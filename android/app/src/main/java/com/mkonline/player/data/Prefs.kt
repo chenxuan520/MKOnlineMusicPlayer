@@ -22,9 +22,18 @@ enum class ThemeMode { SYSTEM, LIGHT, DARK;
     }
 }
 
+/** 运行模式：服务端模式（走 api.php）/ 直连模式（免服务端，客户端直连音源） */
+enum class AppMode { SERVER, DIRECT;
+    companion object {
+        fun fromInt(v: Int): AppMode = entries.getOrElse(v) { SERVER }
+    }
+}
+
 data class Settings(
+    val appMode: AppMode = AppMode.SERVER,
     val serverUrl: String = "",
     val authenticated: Boolean = false,
+    val neteaseCookie: String = "",
     val filterVip: Boolean = true,
     val hotCommentsOnly: Boolean = false,
     val recommendDomain: String = "",
@@ -36,18 +45,21 @@ data class Settings(
 
 /**
  * 本地持久化，对齐 Web 端 playerSavedata/playerReaddata，
- * 后台地址/认证状态/设置/队列/历史都放这里。
+ * 运行模式/后台地址/认证状态/设置/队列/历史/直连模式本地收藏都放这里。
  */
 class Prefs(context: Context) {
     private val sp: SharedPreferences =
         context.getSharedPreferences("mkplayer", Context.MODE_PRIVATE)
+    private val localLock = Any()
 
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<Settings> = _settings
 
     private fun load(): Settings = Settings(
+        appMode = AppMode.fromInt(sp.getInt("appMode", 0)),
         serverUrl = sp.getString("serverUrl", "") ?: "",
         authenticated = sp.getBoolean("authenticated", false),
+        neteaseCookie = sp.getString("neteaseCookie", "") ?: "",
         filterVip = sp.getBoolean("filterVip", true),
         hotCommentsOnly = sp.getBoolean("hotCommentsOnly", false),
         recommendDomain = sp.getString("recommendDomain", "") ?: "",
@@ -57,11 +69,13 @@ class Prefs(context: Context) {
         themeMode = ThemeMode.fromInt(sp.getInt("themeMode", 0)),
     )
 
-    fun update(transform: (Settings) -> Settings) {
+    fun update(transform: (Settings) -> Settings) = synchronized(localLock) {
         val s = transform(_settings.value)
         sp.edit()
+            .putInt("appMode", s.appMode.ordinal)
             .putString("serverUrl", s.serverUrl)
             .putBoolean("authenticated", s.authenticated)
+            .putString("neteaseCookie", s.neteaseCookie)
             .putBoolean("filterVip", s.filterVip)
             .putBoolean("hotCommentsOnly", s.hotCommentsOnly)
             .putString("recommendDomain", s.recommendDomain)
@@ -126,4 +140,132 @@ class Prefs(context: Context) {
     }
 
     fun clearHistory() = sp.edit().remove("history").apply()
+
+    // ---------- 直连模式本地收藏（最新在前，独立于服务端收藏） ----------
+
+    private fun readLocalCollectionsUnlocked(): MutableList<Song> {
+        val raw = sp.getString("localCollections", null) ?: return mutableListOf()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<Song>(arr.length())
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { list.add(Song.fromJson(it)) }
+            }
+            list
+        }.getOrElse { mutableListOf() }
+    }
+
+    private fun writeLocalCollectionsUnlocked(list: List<Song>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("localCollections", arr.toString()).apply()
+    }
+
+    fun loadLocalCollections(): List<Song> = synchronized(localLock) {
+        readLocalCollectionsUnlocked()
+    }
+
+    fun addLocalCollection(song: Song): Pair<Boolean, String> = synchronized(localLock) {
+        val list = readLocalCollectionsUnlocked()
+        if (list.any { it.key == song.key }) return@synchronized false to "歌曲已收藏"
+        list.add(0, song)
+        writeLocalCollectionsUnlocked(list)
+        true to "歌曲已收藏"
+    }
+
+    fun removeLocalCollection(song: Song, recordFailed: Boolean = false): Pair<Boolean, String> =
+        synchronized(localLock) {
+            val list = readLocalCollectionsUnlocked()
+            val idx = list.indexOfFirst { it.key == song.key }
+            if (idx < 0) return@synchronized false to "歌曲不在收藏列表中"
+            val removed = list.removeAt(idx)
+            writeLocalCollectionsUnlocked(list)
+            if (recordFailed) {
+                addLocalRemovedUnlocked(removed)
+            }
+            true to "歌曲已取消收藏"
+        }
+
+    fun checkLocalCollection(song: Song): Boolean = synchronized(localLock) {
+        readLocalCollectionsUnlocked().any { it.key == song.key }
+    }
+
+    /**
+     * 合并导入到本地收藏（按 key 去重，保留现有顺序并按导入源原有顺序追加）。
+     * @return Pair(新增数, 跳过重复数)
+     */
+    fun mergeIntoLocalCollections(songs: List<Song>): Pair<Int, Int> = synchronized(localLock) {
+        val list = readLocalCollectionsUnlocked()
+        val existing = list.mapTo(HashSet()) { it.key }
+        var added = 0
+        var skipped = 0
+        for (song in songs) {
+            if (existing.add(song.key)) {
+                list.add(song)
+                added++
+            } else {
+                skipped++
+            }
+        }
+        if (added > 0) writeLocalCollectionsUnlocked(list)
+        added to skipped
+    }
+
+    // ---------- 直连模式本地失效清除记录（最新在前） ----------
+
+    private fun readLocalRemovedUnlocked(): MutableList<RemovedSong> {
+        val raw = sp.getString("localRemoved", null) ?: return mutableListOf()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<RemovedSong>(arr.length())
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { list.add(RemovedSong.fromJson(it)) }
+            }
+            list
+        }.getOrElse { mutableListOf() }
+    }
+
+    private fun writeLocalRemovedUnlocked(list: List<RemovedSong>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("localRemoved", arr.toString()).apply()
+    }
+
+    private fun addLocalRemovedUnlocked(song: Song) {
+        val list = readLocalRemovedUnlocked()
+        list.removeAll { it.song.key == song.key }
+        list.add(0, RemovedSong(song = song, removedAt = System.currentTimeMillis() / 1000L))
+        writeLocalRemovedUnlocked(list)
+    }
+
+    fun loadLocalRemoved(): List<RemovedSong> = synchronized(localLock) {
+        readLocalRemovedUnlocked()
+    }
+
+    fun removeLocalRemoved(song: Song): Pair<Boolean, String> = synchronized(localLock) {
+        val list = readLocalRemovedUnlocked()
+        val removed = list.removeAll { it.song.key == song.key }
+        if (!removed) return@synchronized false to "记录中不存在该歌曲"
+        writeLocalRemovedUnlocked(list)
+        true to "记录已删除"
+    }
+
+    fun clearLocalRemoved() = synchronized(localLock) {
+        sp.edit().putString("localRemoved", "[]").apply()
+    }
+
+    fun restoreLocalRemoved(song: Song): Pair<Boolean, String> = synchronized(localLock) {
+        val removedList = readLocalRemovedUnlocked()
+        val idx = removedList.indexOfFirst { it.song.key == song.key }
+        if (idx < 0) return@synchronized false to "记录中不存在该歌曲"
+        val item = removedList.removeAt(idx)
+        val collections = readLocalCollectionsUnlocked()
+        val exists = collections.any { it.key == item.song.key }
+        if (!exists) {
+            collections.add(0, item.song)
+            writeLocalCollectionsUnlocked(collections)
+        }
+        writeLocalRemovedUnlocked(removedList)
+        true to (if (exists) "歌曲已在收藏中，已删除该记录" else "已恢复到收藏")
+    }
 }

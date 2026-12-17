@@ -10,7 +10,7 @@ import com.mkonline.player.playback.PlayerManager
 /** 手动依赖注入容器，避免引入 Hilt 等编译期依赖。 */
 class AppContainer(val app: Application) {
     val prefs: Prefs by lazy { Prefs(app) }
-    val api: Api by lazy { Api { prefs.settings.value } }
+    val api: Api by lazy { Api(prefs) }
     val playerManager: PlayerManager by lazy { PlayerManager(app, prefs, api) }
 
     init {

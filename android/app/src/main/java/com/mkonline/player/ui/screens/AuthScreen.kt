@@ -12,6 +12,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,11 +29,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.mkonline.player.AppContainer
+import com.mkonline.player.data.AppMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * 首次启动 / 登出后进入：配置服务器地址并验证入口密码。
- * 与 Web 端 `api.php?types=auth` 一致，密码写死在服务端 [api.php] 的 MKPLAYER_PASSWORD。
+ * 首次启动 / 登出后进入：
+ * - 服务端模式：配置服务器地址并验证入口密码（对齐 Web 端 `api.php?types=auth`）
+ * - 直连模式（免服务端）：跳过服务器验证，客户端直接请求上游音乐平台，收藏存在本机
  */
 @Composable
 fun AuthScreen(container: AppContainer, onSuccess: () -> Unit) {
@@ -96,18 +100,27 @@ fun AuthScreen(container: AppContainer, onSuccess: () -> Unit) {
                 loading = true
                 error = null
                 scope.launch {
-                    // 先保存服务器地址，Api 才能正确拼出 endpoint
-                    container.prefs.update { it.copy(serverUrl = server.trim(), authenticated = false) }
+                    // 先保存服务器地址与服务端模式，Api 才能正确拼出 endpoint
+                    container.prefs.update {
+                        it.copy(
+                            appMode = AppMode.SERVER,
+                            serverUrl = server.trim(),
+                            authenticated = false,
+                        )
+                    }
                     try {
                         val (ok, msg) = container.api.auth(password.trim())
                         loading = false
                         if (ok) {
-                            container.prefs.update { it.copy(authenticated = true) }
+                            container.prefs.update {
+                                it.copy(appMode = AppMode.SERVER, authenticated = true)
+                            }
                             onSuccess()
                         } else {
                             error = msg.ifEmpty { "密码错误" }
                         }
                     } catch (e: Exception) {
+                        if (e is CancellationException) throw e
                         loading = false
                         error = e.message ?: "服务器不可达"
                     }
@@ -123,14 +136,26 @@ fun AuthScreen(container: AppContainer, onSuccess: () -> Unit) {
                     strokeWidth = 2.dp,
                 )
             } else {
-                Text("登录")
+                Text("登录服务器")
             }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = {
+                container.prefs.update { it.copy(appMode = AppMode.DIRECT) }
+                onSuccess()
+            },
+            enabled = !loading,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("使用直连模式（免服务端）")
         }
 
         Spacer(Modifier.height(24.dp))
         Text(
-            "服务器地址填部署 api.php 的站点（含端口/子目录均可）。\n" +
-                "默认密码见服务端 api.php 中的 MKPLAYER_PASSWORD。",
+            "服务端模式：填写部署 api.php 的站点地址及密码，收藏与 Web 端同步。\n" +
+                "直连模式（免服务端）：无需自建后端，端上直连音源，收藏保存在本机；后续可在「设置」中随时切换并互导收藏。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

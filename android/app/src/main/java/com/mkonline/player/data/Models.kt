@@ -79,6 +79,23 @@ data class CommentItem(
     val content: String,
 )
 
+/** 因失效被移除的收藏记录（对齐服务端 collections/removed.json）。 */
+data class RemovedSong(
+    val song: Song,
+    val removedAt: Long = 0L,
+) {
+    fun toJson(): JSONObject = song.toJson().apply {
+        put("removed_at", removedAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): RemovedSong = RemovedSong(
+            song = Song.fromJson(o),
+            removedAt = o.optLong("removed_at", 0L),
+        )
+    }
+}
+
 data class LyricLine(val timeMs: Long, val text: String)
 
 /** org.json 的 optString 会把 JSON null 变成字符串 "null"，这里统一处理。 */

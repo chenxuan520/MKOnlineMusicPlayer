@@ -7,7 +7,7 @@ import android.os.Environment
 import com.mkonline.player.data.Api
 import com.mkonline.player.data.Song
 
-/** 歌曲下载：先经 api.php(types=download) 由服务端取回并缓存，再用系统下载器落到公共音乐目录。 */
+/** 歌曲下载：服务端模式经 api.php 中转缓存，直连模式直下 CDN 地址，再用系统下载器落到公共音乐目录。 */
 object Downloads {
 
     private fun sanitize(name: String): String =
@@ -26,6 +26,10 @@ object Downloads {
             ?: return "系统下载服务不可用"
         val fileName = "${sanitize(song.name)} - ${sanitize(song.artist)}.mp3"
         val req = DownloadManager.Request(Uri.parse(remote))
+            .addRequestHeader(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36",
+            )
             .setTitle("${song.name} - ${song.artist}")
             .setDescription(remote)
             .setMimeType("audio/mpeg")

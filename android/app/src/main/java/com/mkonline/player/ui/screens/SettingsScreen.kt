@@ -8,8 +8,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -21,19 +23,29 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import com.mkonline.player.AppContainer
+import com.mkonline.player.data.AppMode
+import com.mkonline.player.data.DirectMeting
+import com.mkonline.player.data.Settings
+import com.mkonline.player.data.ThemeMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(container: AppContainer) {
     val settings by container.prefs.settings.collectAsState()
     val pm = container.playerManager
+    val scope = rememberCoroutineScope()
 
+    var neteaseCookie by remember(settings.neteaseCookie) {
+        mutableStateOf(settings.neteaseCookie)
+    }
     var recommendDomain by remember(settings.recommendDomain) {
         mutableStateOf(settings.recommendDomain)
     }
@@ -43,6 +55,10 @@ fun SettingsScreen(container: AppContainer) {
     var recommendFavCount by remember(settings.recommendFavCount) {
         mutableStateOf(settings.recommendFavCount.toString())
     }
+    var syncing by remember { mutableStateOf(false) }
+    var syncStatus by remember { mutableStateOf("") }
+
+    val serverReady = settings.authenticated && settings.serverUrl.isNotBlank()
 
     Column(
         Modifier
@@ -51,19 +67,163 @@ fun SettingsScreen(container: AppContainer) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // 服务器
-        SectionTitle("服务器")
+        // 运行模式
+        SectionTitle("运行模式")
+        AppModeRow(
+            current = settings.appMode,
+            onSelect = { mode ->
+                if (mode == settings.appMode) return@AppModeRow
+                if (mode == AppMode.DIRECT) {
+                    container.prefs.update { it.copy(appMode = AppMode.DIRECT) }
+                    pm.toast("已切换为直连模式（免服务端）")
+                } else {
+                    if (serverReady) {
+                        container.prefs.update { it.copy(appMode = AppMode.SERVER) }
+                        pm.toast("已切换为服务端模式")
+                    } else {
+                        // 尚未登录过服务器，置为服务端模式后由 AppNav 自动跳转登录页
+                        container.prefs.update {
+                            it.copy(appMode = AppMode.SERVER, authenticated = false)
+                        }
+                    }
+                }
+            },
+        )
         Text(
-            "当前地址：${settings.serverUrl.ifEmpty { "未配置" }}",
+            if (settings.appMode == AppMode.DIRECT) {
+                "当前为直连模式（免服务端）：端上直连网易云/酷狗/QQ 音源，收藏与清除记录保存在本机。"
+            } else {
+                "当前为服务端模式：通过 api.php 代理音源，收藏与清除记录保存在服务端并与 Web 端同步。"
+            },
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        OutlinedButton(
-            onClick = {
-                // 置为未认证，AppNav 会自动回到登录页
-                container.prefs.update { it.copy(authenticated = false) }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("更换服务器 / 重新登录") }
+
+        if (settings.appMode == AppMode.SERVER) {
+            Text(
+                "当前地址：${settings.serverUrl.ifEmpty { "未配置" }}",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+                onClick = {
+                    // 置为未认证，AppNav 会自动回到登录页
+                    container.prefs.update { it.copy(appMode = AppMode.SERVER, authenticated = false) }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("更换服务器 / 重新登录") }
+        } else {
+            if (serverReady) {
+                Text(
+                    "已记录服务器：${settings.serverUrl}（可随时切回或互导收藏）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            OutlinedTextField(
+                value = neteaseCookie,
+                onValueChange = { neteaseCookie = it },
+                label = { Text("网易云 Cookie（可选，直连模式生效）") },
+                placeholder = { Text("留空使用内置默认头，网易云受限时可填入") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(
+                onClick = {
+                    val clean = DirectMeting.sanitizeHeaderValue(neteaseCookie)
+                    neteaseCookie = clean
+                    container.prefs.update { it.copy(neteaseCookie = clean) }
+                    pm.toast(if (clean.isEmpty()) "已恢复默认网易云 Cookie" else "已保存网易云 Cookie")
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("保存网易云 Cookie") }
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+        // 收藏互导（服务端 ↔ 本机）
+        SectionTitle("收藏互导（服务端 ↔ 本机）")
+        Text(
+            "服务端收藏与直连本机收藏相互独立，支持去重合并互导。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (!serverReady) {
+            Text(
+                "尚未登录服务器，需先验证一次服务器地址后才可互导。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+                onClick = {
+                    container.prefs.update { it.copy(appMode = AppMode.SERVER, authenticated = false) }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("去登录服务器") }
+        } else {
+            OutlinedButton(
+                onClick = {
+                    if (syncing) return@OutlinedButton
+                    syncing = true
+                    syncStatus = "正在从服务端导入到本机…"
+                    scope.launch {
+                        try {
+                            val (added, skipped) = container.api.importCollectionsFromServer()
+                            pm.refreshFavorite()
+                            val msg = "已从服务端导入 $added 首到本机（跳过 $skipped 首重复）"
+                            syncStatus = msg
+                            pm.toast(msg)
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            val msg = e.message ?: "从服务端导入失败"
+                            syncStatus = msg
+                            pm.toast(msg)
+                        } finally {
+                            syncing = false
+                        }
+                    }
+                },
+                enabled = !syncing,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("从服务端导入到本机") }
+
+            OutlinedButton(
+                onClick = {
+                    if (syncing) return@OutlinedButton
+                    syncing = true
+                    syncStatus = "正在从本机导出到服务端…"
+                    scope.launch {
+                        try {
+                            val (added, skipped, failed) = container.api.exportCollectionsToServer()
+                            pm.refreshFavorite()
+                            val msg = buildString {
+                                append("已导出 $added 首到服务端（跳过 $skipped 首重复")
+                                if (failed > 0) append("，$failed 首失败")
+                                append("）")
+                            }
+                            syncStatus = msg
+                            pm.toast(msg)
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            val msg = e.message ?: "导出到服务端失败"
+                            syncStatus = msg
+                            pm.toast(msg)
+                        } finally {
+                            syncing = false
+                        }
+                    }
+                },
+                enabled = !syncing,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("从本机导出到服务端") }
+
+            if (syncStatus.isNotEmpty()) {
+                Text(
+                    syncStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
@@ -106,7 +266,15 @@ fun SettingsScreen(container: AppContainer) {
         OutlinedTextField(
             value = recommendDomain,
             onValueChange = { recommendDomain = it },
-            label = { Text("推荐服务域名（可选，留空用服务器地址）") },
+            label = {
+                Text(
+                    if (settings.appMode == AppMode.DIRECT) {
+                        "推荐服务域名（直连模式必填）"
+                    } else {
+                        "推荐服务域名（可选，留空用服务器地址）"
+                    }
+                )
+            },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -146,7 +314,7 @@ fun SettingsScreen(container: AppContainer) {
         SectionTitle("关于")
         Text("MKOnline 在线音乐 · Android v1.0.0", color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(
-            "后端接口：api.php（types=search/url/pic/lyric/playlist/comments/collections/download/auth）",
+            "支持服务端模式（api.php）与直连模式（免服务端），收藏独立存储并支持双向互导。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -175,14 +343,37 @@ private fun SwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean
 }
 
 @Composable
+private fun AppModeRow(
+    current: AppMode,
+    onSelect: (AppMode) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FilterChip(
+            selected = current == AppMode.SERVER,
+            onClick = { onSelect(AppMode.SERVER) },
+            label = { Text("服务端模式") },
+        )
+        FilterChip(
+            selected = current == AppMode.DIRECT,
+            onClick = { onSelect(AppMode.DIRECT) },
+            label = { Text("直连模式（免服务端）") },
+        )
+    }
+}
+
+@Composable
 private fun ThemeModeRow(
-    settings: com.mkonline.player.data.Settings,
-    onUpdate: (com.mkonline.player.data.ThemeMode) -> Unit,
+    settings: Settings,
+    onUpdate: (ThemeMode) -> Unit,
 ) {
     val modes = listOf(
-        com.mkonline.player.data.ThemeMode.SYSTEM to "跟随系统",
-        com.mkonline.player.data.ThemeMode.LIGHT to "浅色",
-        com.mkonline.player.data.ThemeMode.DARK to "深色",
+        ThemeMode.SYSTEM to "跟随系统",
+        ThemeMode.LIGHT to "浅色",
+        ThemeMode.DARK to "深色",
     )
     Row(
         Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -190,7 +381,7 @@ private fun ThemeModeRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         modes.forEach { (mode, label) ->
-            androidx.compose.material3.FilterChip(
+            FilterChip(
                 selected = settings.themeMode == mode,
                 onClick = { onUpdate(mode) },
                 label = { Text(label) },

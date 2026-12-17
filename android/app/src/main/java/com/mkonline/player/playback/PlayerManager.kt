@@ -72,6 +72,7 @@ class PlayerManager(
     private var failStreak = 0
 
     private var lyricJob: kotlinx.coroutines.Job = kotlinx.coroutines.Job()
+    private var favoriteJob: kotlinx.coroutines.Job = kotlinx.coroutines.Job()
 
     init {
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
@@ -306,9 +307,13 @@ class PlayerManager(
 
     fun refreshFavorite(song: Song? = null) {
         val s = song ?: currentSong.value ?: return
-        scope.launch {
+        val mode = prefs.settings.value.appMode
+        favoriteJob.cancel()
+        favoriteJob = scope.launch {
             val fav = api.collectionCheck(s)
-            if (currentSong.value?.key == s.key) currentFavorite.value = fav
+            if (currentSong.value?.key == s.key && prefs.settings.value.appMode == mode) {
+                currentFavorite.value = fav
+            }
         }
     }
 

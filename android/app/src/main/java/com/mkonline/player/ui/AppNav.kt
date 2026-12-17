@@ -31,6 +31,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.mkonline.player.AppContainer
+import com.mkonline.player.data.AppMode
 import com.mkonline.player.data.Song
 import com.mkonline.player.ui.components.MiniPlayer
 import com.mkonline.player.ui.screens.AuthScreen
@@ -69,10 +70,12 @@ fun AppNav(container: AppContainer) {
         pm.toasts.collect { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
     }
 
-    // 认证状态失效（登出 / 改服务器）时回到登录页，并清理进程级缓存避免跨会话泄漏
-    LaunchedEffect(settings.authenticated, settings.serverUrl) {
-        val authed = settings.authenticated && settings.serverUrl.isNotBlank()
-        if (!authed && nav.currentDestination?.route != "auth") {
+    // 服务端模式下认证状态失效（登出 / 改服务器）时回到登录页；直连模式无需认证可直接进入主页
+    val canEnterHome = settings.appMode == AppMode.DIRECT ||
+        (settings.authenticated && settings.serverUrl.isNotBlank())
+
+    LaunchedEffect(canEnterHome) {
+        if (!canEnterHome && nav.currentDestination?.route != "auth") {
             clearSearchCache()
             clearSheetCache()
             container.playerManager.clearQueue()
@@ -80,7 +83,12 @@ fun AppNav(container: AppContainer) {
         }
     }
 
-    val start = if (settings.authenticated && settings.serverUrl.isNotBlank()) "home" else "auth"
+    // 运行模式切换时刷新当前曲目的收藏图标状态（服务端收藏与本机直连收藏独立）
+    LaunchedEffect(settings.appMode) {
+        pm.refreshFavorite()
+    }
+
+    val start = if (canEnterHome) "home" else "auth"
 
     NavHost(navController = nav, startDestination = start) {
         composable("auth") {
