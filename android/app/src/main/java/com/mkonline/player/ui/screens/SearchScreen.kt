@@ -75,12 +75,11 @@ fun clearSearchCache() = SearchHolder.reset()
 
 private val sources = listOf(
     "netease" to "网易云",
+    "tencent" to "QQ音乐",
     "joox" to "JOOX",
-    "gd_netease" to "网易云·GD",
-    "kuwo" to "酷我",
     "bilibili" to "B站",
     "kugou" to "酷狗",
-    "tencent" to "QQ音乐",
+    "kuwo" to "酷我",
     "audius" to "Audius",
 )
 
