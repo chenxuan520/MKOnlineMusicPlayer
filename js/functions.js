@@ -1095,6 +1095,35 @@ function settingsBox() {
     });
 }
 
+// 动态渲染搜索弹窗内的音源单选组（数据源来自 api.php?types=sources）
+function renderSearchSources(sources) {
+    var $box = $(".layui-layer #music-source");
+    if ($box.length === 0 || !$.isArray(sources) || sources.length === 0) return;
+
+    var hasCurrent = false;
+    for (var i = 0; i < sources.length; i++) {
+        if (sources[i] && sources[i].id === rem.source) {
+            hasCurrent = true;
+            break;
+        }
+    }
+    if (!hasCurrent) {
+        rem.source = sources[0].id;
+    }
+
+    var html = '';
+    for (var j = 0; j < sources.length; j++) {
+        var s = sources[j];
+        if (!s || !s.id || !s.name) continue;
+        var checked = (s.id === rem.source) ? ' checked' : '';
+        html += '<label><input type="radio" name="source" value="' + mkEscapeHtml(s.id) + '" title="' + mkEscapeHtml(s.name) + '"' + checked + '></label>';
+    }
+    if (html) {
+        $box.html(html);
+        if (form) form.render('radio');
+    }
+}
+
 // 展现搜索弹窗
 function searchBox() {
     var boxWidth = Math.min(440, $(window).width() - 24) + 'px';
@@ -1108,8 +1137,16 @@ function searchBox() {
         success: function(){
             // 恢复上一次的输入
             $("#search-wd").focus().val(rem.wd);
-            $("#music-source input[name='source'][value='" + rem.source + "']").prop("checked", "checked");
-            form.render();
+            if ($.isArray(rem.sources) && rem.sources.length > 0) {
+                renderSearchSources(rem.sources);
+            } else {
+                $("#music-source input[name='source'][value='" + rem.source + "']").prop("checked", "checked");
+                form.render();
+            }
+            // 每次打开搜索弹窗刷新一次服务端音源配置，后端改配置后无需清缓存即可生效
+            if (typeof ajaxLoadSources === 'function') {
+                ajaxLoadSources(renderSearchSources);
+            }
         },
         content: $('#layer-form-box').html(),
         cancel: function(){}

@@ -40,7 +40,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
 import com.mkonline.player.AppContainer
+import com.mkonline.player.data.Api
+import com.mkonline.player.data.AppMode
 import com.mkonline.player.data.Song
+import com.mkonline.player.data.SourceOption
 import com.mkonline.player.ui.components.EmptyHint
 import com.mkonline.player.ui.components.LoadingBox
 import com.mkonline.player.ui.components.SongActionDialog
@@ -73,16 +76,6 @@ private object SearchHolder {
 /** 登出/切换服务器时清理进程级搜索缓存，避免跨会话泄漏旧结果。 */
 fun clearSearchCache() = SearchHolder.reset()
 
-private val sources = listOf(
-    "netease" to "网易云",
-    "tencent" to "QQ音乐",
-    "joox" to "JOOX",
-    "bilibili" to "B站",
-    "kugou" to "酷狗",
-    "kuwo" to "酷我",
-    "audius" to "Audius",
-)
-
 @Composable
 fun SearchScreen(
     container: AppContainer,
@@ -94,8 +87,25 @@ fun SearchScreen(
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
 
+    var sources by remember(settings.appMode, settings.serverUrl) {
+        mutableStateOf(
+            if (settings.appMode == AppMode.DIRECT) Api.DEFAULT_SOURCES
+            else container.prefs.loadServerSources().ifEmpty { Api.DEFAULT_SOURCES }
+        )
+    }
     var keyword by remember { mutableStateOf(SearchHolder.keyword) }
     var source by remember { mutableStateOf(SearchHolder.source) }
+
+    LaunchedEffect(settings.appMode, settings.serverUrl, settings.authenticated) {
+        val loaded = container.api.searchSources()
+        if (loaded.isNotEmpty()) {
+            sources = loaded
+            if (loaded.none { it.id == source }) {
+                source = loaded.first().id
+                SearchHolder.source = source
+            }
+        }
+    }
     val results = SearchHolder.results
     val listState = rememberLazyListState()
     // 进入页面时强制清除可能残留的 loading 状态（上次切 Tab 时协程被取消可能没走到 finally）
@@ -172,17 +182,17 @@ fun SearchScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            items(sources, key = { it.first }) { (id, label) ->
+            items(sources, key = { it.id }) { opt ->
                 FilterChip(
-                    selected = source == id,
+                    selected = source == opt.id,
                     onClick = {
-                        source = id
-                        SearchHolder.source = id
+                        source = opt.id
+                        SearchHolder.source = opt.id
                         if (keyword.isNotBlank() && (SearchHolder.searched || results.isNotEmpty())) {
                             doSearch(true)
                         }
                     },
-                    label = { Text(label) },
+                    label = { Text(opt.name) },
                 )
             }
         }

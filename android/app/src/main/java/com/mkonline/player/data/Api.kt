@@ -41,6 +41,19 @@ data class ResolvedStream(
  */
 class Api(private val prefs: Prefs) {
 
+    companion object {
+        /** 客户端内置默认音源（直连/离线模式固定使用，服务端模式拉取失败时作兜底）。 */
+        val DEFAULT_SOURCES: List<SourceOption> = listOf(
+            SourceOption("netease", "网易云"),
+            SourceOption("tencent", "QQ音乐"),
+            SourceOption("joox", "JOOX"),
+            SourceOption("bilibili", "B站"),
+            SourceOption("kugou", "酷狗"),
+            SourceOption("kuwo", "酷我"),
+            SourceOption("audius", "Audius"),
+        )
+    }
+
     private fun settings(): Settings = prefs.settings.value
     private val isDirect: Boolean get() = settings().appMode == AppMode.DIRECT
 
@@ -130,6 +143,33 @@ class Api(private val prefs: Prefs) {
             postBlocking(mapOf("types" to "auth", "password" to password))
         )
         o.optBoolean("success") to o.jsonStr("message")
+    }
+
+    // ---------- 搜索音源列表 ----------
+
+    /**
+     * 获取当前可用搜索音源：
+     * - 直连模式：直接使用客户端内置默认列表
+     * - 服务端模式：从 api.php?types=sources 拉取最新顺序与开关并缓存，网络异常时回退上次缓存或默认列表
+     */
+    suspend fun searchSources(): List<SourceOption> = withContext(Dispatchers.IO) {
+        if (isDirect) return@withContext DEFAULT_SOURCES
+        val remote = runCatching {
+            val o = jsonObject(postBlocking(mapOf("types" to "sources"), httpClient = probeClient))
+            if (!o.optBoolean("success")) return@runCatching emptyList<SourceOption>()
+            val arr = o.optJSONArray("sources") ?: return@runCatching emptyList<SourceOption>()
+            val out = ArrayList<SourceOption>(arr.length())
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { SourceOption.fromJson(it)?.let(out::add) }
+            }
+            out
+        }.getOrDefault(emptyList())
+        if (remote.isNotEmpty()) {
+            prefs.saveServerSources(remote)
+            remote
+        } else {
+            prefs.loadServerSources().ifEmpty { DEFAULT_SOURCES }
+        }
     }
 
     // ---------- 搜索 ----------

@@ -5,6 +5,25 @@
  * 时间：2018-3-11
  *************************************************/
 
+// 从服务端拉取可用搜索音源列表（api.php?types=sources）
+function ajaxLoadSources(callback) {
+    $.ajax({
+        type: mkPlayer.method,
+        url: mkPlayer.api,
+        data: "types=sources",
+        dataType: mkPlayer.dataType,
+        success: function(jsonData) {
+            if (jsonData && jsonData.success && $.isArray(jsonData.sources) && jsonData.sources.length > 0) {
+                rem.sources = jsonData.sources;
+                if (typeof callback === 'function') callback(rem.sources);
+            }
+        },
+        error: function() {
+            // 拉取失败时保留前端默认/已缓存音源选项
+        }
+    });
+}
+
 // ajax加载搜索结果
 function ajaxSearch() {
     if(rem.wd === ""){

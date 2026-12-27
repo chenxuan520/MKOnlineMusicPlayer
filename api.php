@@ -30,6 +30,19 @@ define('TEMP_PATH', 'temp/');       // 临时文件目录，用于存放下载�
 define('MKPLAYER_PASSWORD', '123456'); // 前端入口密码（写死在服务端，修改此值即可）
 define('GD_MUSIC_API', 'https://music-api.gdstudio.xyz/api.php'); // 第三方 GD 音乐台兼容 API（供 joox / gd_netease 使用）
 
+// 搜索音源列表配置（服务端统一下发给 Web 端与 Android 服务端模式；调整顺序或 enabled 即可实时生效，无需重编客户端）
+// 若根目录存在 sources.json，则优先读取 sources.json
+$music_sources = array(
+    array('id' => 'netease',    'name' => '网易云',    'enabled' => true),
+    array('id' => 'tencent',    'name' => 'QQ音乐',    'enabled' => true),
+    array('id' => 'joox',       'name' => 'JOOX',      'enabled' => true),
+    array('id' => 'bilibili',   'name' => 'B站',       'enabled' => true),
+    array('id' => 'kugou',      'name' => '酷狗',      'enabled' => true),
+    array('id' => 'kuwo',       'name' => '酷我',      'enabled' => true),
+    array('id' => 'audius',     'name' => 'Audius',    'enabled' => true),
+    array('id' => 'gd_netease', 'name' => '网易云·GD', 'enabled' => false),
+);
+
 /*
  如果遇到程序不能正常运行，请开启调试模式，然后访问 http://你的网站/音乐播放器地址/api.php ，进入服务器运行环境检测。
  此外，开启调试模式后，程序将输出详细的运行错误信息，方便定位错误原因。
@@ -78,6 +91,29 @@ if(defined('TEMP_PATH') && !is_dir(TEMP_PATH)) createFolders(TEMP_PATH);
 $types = getParam('types');
 switch($types)   // 根据请求的 Api，执行相应操作
 {
+    case 'sources': // 下发可用搜索音源配置（供 Web 与 Android 服务端模式动态渲染）
+        $configured = $music_sources;
+        if (file_exists('sources.json')) {
+            $jsonSources = json_decode((string)file_get_contents('sources.json'), true);
+            if (is_array($jsonSources) && !empty($jsonSources)) {
+                $configured = $jsonSources;
+            }
+        }
+        $enabledSources = array();
+        foreach ($configured as $item) {
+            if (!is_array($item) || empty($item['id']) || empty($item['name'])) {
+                continue;
+            }
+            if (array_key_exists('enabled', $item) && !$item['enabled']) {
+                continue;
+            }
+            $enabledSources[] = array(
+                'id' => ExtraSources::sanitizeSource($item['id']),
+                'name' => (string)$item['name'],
+            );
+        }
+        echojson(json_encode(array('success' => true, 'sources' => $enabledSources)));
+        break;
     case 'auth': // 简单密码校验（服务端写死）
         $input = getParam('password');
         $resp = array('success' => false);

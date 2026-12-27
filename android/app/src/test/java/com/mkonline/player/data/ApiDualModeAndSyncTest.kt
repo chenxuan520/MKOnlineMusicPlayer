@@ -485,4 +485,29 @@ class ApiDualModeAndSyncTest {
         prefs.update { it.copy(autoFallbackSource = false) }
         assertEquals(null, api.resolvePlayableStreamBlocking("tencent", "missingMid", "晴天", "周杰伦"))
     }
+
+    @Test
+    fun searchSourcesUsesServerConfigInServerModeAndBuiltInInDirectMode() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                serverHitCount.incrementAndGet()
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"success":true,"sources":[{"id":"joox","name":"JOOX"},{"id":"bilibili","name":"B站"}]}""")
+            }
+        }
+
+        // 1) 服务端模式：按服务端下发顺序展示并落本地缓存
+        prefs.update { it.copy(appMode = AppMode.SERVER, serverUrl = baseUrl, authenticated = true) }
+        val remote = api.searchSources()
+        assertEquals(listOf("joox", "bilibili"), remote.map { it.id })
+        assertEquals(listOf("JOOX", "B站"), prefs.loadServerSources().map { it.name })
+
+        // 2) 直连模式：不请求服务端，直接返回内置列表
+        serverHitCount.set(0)
+        prefs.update { it.copy(appMode = AppMode.DIRECT) }
+        val direct = api.searchSources()
+        assertEquals(Api.DEFAULT_SOURCES, direct)
+        assertEquals(0, serverHitCount.get())
+    }
 }

@@ -98,6 +98,22 @@ data class RemovedSong(
 
 data class LyricLine(val timeMs: Long, val text: String)
 
+/** 搜索音源选项（服务端模式下由 api.php?types=sources 下发，直连模式使用客户端内置列表）。 */
+data class SourceOption(
+    val id: String,
+    val name: String,
+) {
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("name", name)
+
+    companion object {
+        fun fromJson(o: JSONObject): SourceOption? {
+            val id = o.jsonStr("id").trim()
+            val name = o.jsonStr("name").trim()
+            return if (id.isNotEmpty() && name.isNotEmpty()) SourceOption(id, name) else null
+        }
+    }
+}
+
 /** org.json 的 optString 会把 JSON null 变成字符串 "null"，这里统一处理。 */
 fun JSONObject.jsonStr(key: String, def: String = ""): String =
     if (isNull(key)) def else optString(key, def)

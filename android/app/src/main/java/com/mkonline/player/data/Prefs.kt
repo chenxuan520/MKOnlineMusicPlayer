@@ -147,6 +147,26 @@ class Prefs(context: Context) {
 
     fun clearHistory() = sp.edit().remove("history").apply()
 
+    // ---------- 服务端下发的搜索音源缓存（冷启动立即可用，联网后自动刷新） ----------
+
+    fun saveServerSources(list: List<SourceOption>) = synchronized(localLock) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("serverSources", arr.toString()).apply()
+    }
+
+    fun loadServerSources(): List<SourceOption> = synchronized(localLock) {
+        val raw = sp.getString("serverSources", null) ?: return@synchronized emptyList()
+        runCatching {
+            val arr = JSONArray(raw)
+            val out = ArrayList<SourceOption>(arr.length())
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { SourceOption.fromJson(it)?.let(out::add) }
+            }
+            out
+        }.getOrElse { emptyList() }
+    }
+
     // ---------- 直连模式本地收藏（最新在前，独立于服务端收藏） ----------
 
     private fun readLocalCollectionsUnlocked(): MutableList<Song> {
