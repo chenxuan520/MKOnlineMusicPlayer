@@ -19,7 +19,7 @@ function ajaxSearch() {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=search&count=" + mkPlayer.loadcount + "&source=" + rem.source + "&pages=" + rem.loadPage + "&name=" + rem.wd + "&filter_vip=" + mkPlayer.filterVip,
+        data: "types=search&count=" + mkPlayer.loadcount + "&source=" + encodeURIComponent(rem.source) + "&pages=" + rem.loadPage + "&name=" + encodeURIComponent(rem.wd) + "&filter_vip=" + mkPlayer.filterVip,
         dataType: mkPlayer.dataType,
         complete: function(XMLHttpRequest, textStatus) {
             if(tmpLoading) layer.close(tmpLoading);    // 关闭加载中动画
@@ -58,13 +58,13 @@ function ajaxSearch() {
                 tempItem =  {
                     id: jsonData[i].id,  // 音乐ID
                     name: jsonData[i].name,  // 音乐名字
-                    artist: jsonData[i].artist[0], // 艺术家名字
+                    artist: $.isArray(jsonData[i].artist) ? jsonData[i].artist.join('/') : (jsonData[i].artist || ''), // 艺术家名字
                     album: jsonData[i].album,    // 专辑名字
                     source: jsonData[i].source,     // 音乐来源
                     url_id: jsonData[i].url_id,  // 链接ID
                     pic_id: jsonData[i].pic_id,  // 封面ID
                     lyric_id: jsonData[i].lyric_id,  // 歌词ID
-                    pic: null,    // 专辑图片
+                    pic: jsonData[i].pic || null,    // 专辑图片
                     url: null   // mp3链接
                 };
                 musicList[0].item.push(tempItem);   // 保存到搜索结果临时列表中
@@ -112,7 +112,7 @@ function ajaxUrl(music, callback)
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=url&id=" + music.id + "&source=" + music.source,
+        data: "types=url&id=" + encodeURIComponent(music.id) + "&source=" + encodeURIComponent(music.source),
         dataType: mkPlayer.dataType,
         success: function(jsonData){
             // 调试信息输出
@@ -222,7 +222,7 @@ function checkMusicUrl(music, callback, opts) {
         $.ajax({
             type: mkPlayer.method,
             url: mkPlayer.api,
-            data: "types=url&id=" + music.id + "&source=" + music.source,
+            data: "types=url&id=" + encodeURIComponent(music.id) + "&source=" + encodeURIComponent(music.source),
             dataType: mkPlayer.dataType,
             success: function(jsonData) {
                 var url = (jsonData && typeof jsonData.url === "string") ? jsonData.url : "";
@@ -276,7 +276,7 @@ function ajaxPic(music, callback)
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=pic&id=" + music.pic_id + "&source=" + music.source,
+        data: "types=pic&id=" + encodeURIComponent(music.pic_id) + "&source=" + encodeURIComponent(music.source),
         dataType: mkPlayer.dataType,
         success: function(jsonData){
             // 调试信息输出
@@ -426,7 +426,10 @@ function ajaxLyric(music, callback, retry, force, reqToken) {
         }
     } catch (e) {}
 
-    var dataStr = "types=lyric&id=" + music.lyric_id + "&source=" + music.source;
+    var dataStr = "types=lyric&id=" + encodeURIComponent(music.lyric_id)
+        + "&source=" + encodeURIComponent(music.source)
+        + "&name=" + encodeURIComponent(music.name || '')
+        + "&artist=" + encodeURIComponent($.isArray(music.artist) ? music.artist.join('/') : (music.artist || ''));
     if (force) {
         dataStr += "&_t=" + Date.now();
     }
@@ -676,7 +679,14 @@ function loadRecommendList(listIndex) {
 }
 
 // 轮询推荐任务状态
-function pollRecommendTask(taskId, listIndex, loadingMsg, token) {
+function pollRecommendTask(taskId, listIndex, loadingMsg, token, attempt) {
+    attempt = attempt || 0;
+    if (attempt >= 120) {
+        layer.close(loadingMsg);
+        layer.msg('推荐任务超时，请重试', {icon: 5});
+        return;
+    }
+    var delay = attempt < 10 ? 300 : 1000;
     // 与请求保持同一域名逻辑（再次从 mkPlayer 或 location 计算，避免为空）
     var domain = mkPlayer.recommendDomain && mkPlayer.recommendDomain.trim()
         ? mkPlayer.recommendDomain.trim()
@@ -692,7 +702,7 @@ function pollRecommendTask(taskId, listIndex, loadingMsg, token) {
             success: function(data) {
                 console.log("轮询任务状态:", data);
                 if (data.status === "processing" || data.status === "pending") {
-                    pollRecommendTask(taskId, listIndex, loadingMsg, token);
+                    pollRecommendTask(taskId, listIndex, loadingMsg, token, attempt + 1);
                 } else if (data.status === "completed") {
                     processRecommendItems(data.data.items, listIndex, loadingMsg);
                 } else if (data.status === "failed") {
@@ -715,7 +725,7 @@ function pollRecommendTask(taskId, listIndex, loadingMsg, token) {
                 }
             }
         });
-    }, 10000); // 每10秒轮询一次
+    }, delay);
 }
 
 // 处理推荐结果
@@ -789,7 +799,7 @@ function searchAndAddSong(keyword, source, callback) {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=search&count=20&source=" + source + "&pages=1&name=" + encodeURIComponent(keyword) + "&filter_vip=" + mkPlayer.filterVip,
+        data: "types=search&count=20&source=" + encodeURIComponent(source) + "&pages=1&name=" + encodeURIComponent(keyword) + "&filter_vip=" + mkPlayer.filterVip,
         dataType: mkPlayer.dataType,
         success: function(jsonData) {
              if (jsonData && jsonData.length > 0) {
@@ -801,13 +811,13 @@ function searchAndAddSong(keyword, source, callback) {
                 var song = {
                     id: chosenData.id,
                     name: chosenData.name,
-                    artist: chosenData.artist[0],
+                    artist: $.isArray(chosenData.artist) ? chosenData.artist.join('/') : (chosenData.artist || ''),
                     album: chosenData.album,
                     source: chosenData.source,
                     url_id: chosenData.url_id,
                     pic_id: chosenData.pic_id,
                     lyric_id: chosenData.lyric_id,
-                    pic: null,
+                    pic: chosenData.pic || null,
                     url: null
                 };
 

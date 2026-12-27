@@ -28,6 +28,7 @@ define('JSONP', false);      // 是否开启JSONP模式，使用远程api时请�
 define('CACHE_PATH', 'cache/');     // 文件缓存目录,请确保该目录存在且有读写权限。如无需缓存，可将此行注释掉
 define('TEMP_PATH', 'temp/');       // 临时文件目录，用于存放下载的歌曲，请确保该目录存在且有读写权限。
 define('MKPLAYER_PASSWORD', '123456'); // 前端入口密码（写死在服务端，修改此值即可）
+define('GD_MUSIC_API', 'https://music-api.gdstudio.xyz/api.php'); // 第三方 GD 音乐台兼容 API（供 joox / gd_netease 使用）
 
 /*
  如果遇到程序不能正常运行，请开启调试模式，然后访问 http://你的网站/音乐播放器地址/api.php ，进入服务器运行环境检测。
@@ -41,18 +42,30 @@ if(!defined('DEBUG') || DEBUG !== true) error_reporting(0); // 屏蔽服务器�
 
 require_once('plugns/Meting.php');
 require_once('plugns/Download.php');
+require_once('plugns/ExtraSources.php');
 
 use Metowolf\Meting;
 use Mxue\Download;
+use MkExtra\ExtraSources;
 
-$source = getParam('source', 'netease');  // 歌曲源
+$source = ExtraSources::sanitizeSource(getParam('source', 'netease'));  // 歌曲源
 $API = new Meting($source);
 $DOWNLOAD = new Download($source);
+$EXTRA = new ExtraSources(
+    defined('GD_MUSIC_API') ? GD_MUSIC_API : '',
+    defined('CACHE_PATH') ? CACHE_PATH : ''
+);
 
 $API->format(true); // 启用格式化功能
 
-if($source == 'kugou' || $source == 'tencent') {
-    define('NO_HTTPS', true);        // 酷狗和QQ源暂不支持 https
+$isHttpsReq = ((isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on')
+    || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https'));
+$selfApiBase = ($isHttpsReq ? 'https://' : 'http://')
+    . (isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : '127.0.0.1')
+    . (isset($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : '/api.php');
+
+if($source == 'kugou' || $source == 'tencent' || $source == 'kuwo' || ($source == 'bilibili' && !$isHttpsReq)) {
+    define('NO_HTTPS', true);        // 酷狗、QQ、酷我源不强制改写 https；HTTP 环境下保留 B 站代理流原协议
 } elseif(($source == 'netease') && $netease_cookie) {
     $API->cookie($netease_cookie);    // 解决网易云 Cookie 失效
 }
@@ -79,10 +92,24 @@ switch($types)   // 根据请求的 Api，执行相应操作
         }
         echojson(json_encode($resp));
         break;
+    case 'bili_stream': // B 站音轨流代理（自动附带 Referer 与 Range 透传，仅校验 BV 号）
+        $id = getParam('id');
+        $EXTRA->streamBilibiliAudio($id);
+        break;
     case 'url':   // 获取歌曲链接
         $id = getParam('id');  // 歌曲ID
 
-        $data = $API->url($id);
+        if (ExtraSources::isExtraSource($source)) {
+            $data = $EXTRA->url($source, $id, 320, $selfApiBase);
+        } else {
+            $data = $API->url($id);
+            if ($source === 'kugou') {
+                $decoded = json_decode($data, true);
+                if (!is_array($decoded) || empty($decoded['url'])) {
+                    $data = json_encode($EXTRA->urlKugouFallback($id));
+                }
+            }
+        }
 
         echojson($data);
         break;
@@ -90,29 +117,59 @@ switch($types)   // 根据请求的 Api，执行相应操作
     case 'pic':   // 获取封面链接
         $id = getParam('id');  // 歌曲ID
 
-        $data = $API->pic($id);
+        if (ExtraSources::isExtraSource($source)) {
+            $data = $EXTRA->pic($source, $id);
+        } else {
+            $data = $API->pic($id);
+        }
 
         echojson($data);
         break;
 
     case 'lyric':       // 获取歌词
         $id = getParam('id');  // 歌曲ID
+        $songName = getParam('name');
+        $songArtist = getParam('artist');
 
+        $cacheKey = md5($id . '|' . $songName . '|' . $songArtist);
         if(defined('CACHE_PATH')) {
-            $cache = CACHE_PATH.$source.'_'.$types.'_'.$id.'.json';
+            $cache = CACHE_PATH.$source.'_'.$types.'_'.$cacheKey.'.json';
 
             if(file_exists($cache)) {   // 缓存存在，则读取缓存
                 $data = file_get_contents($cache);
             } else {
-                $data = $API->lyric($id);
+                if (ExtraSources::isExtraSource($source)) {
+                    $data = $EXTRA->lyric($source, $id, $songName, $songArtist);
+                } else {
+                    $data = $API->lyric($id);
+                    $dec = json_decode($data, true);
+                    if ((!is_array($dec) || trim((string)(isset($dec['lyric']) ? $dec['lyric'] : '')) === '') && $songName !== '') {
+                        $fb = $EXTRA->lyricLrclib($songName, $songArtist);
+                        if ($fb['lyric'] !== '') {
+                            $data = json_encode($fb);
+                        }
+                    }
+                }
 
                 // 只缓存链接获取成功的歌曲
-                if(isset($data) && isset(json_decode($data)->lyric)) {
+                $decodedLrc = json_decode($data, true);
+                if(is_array($decodedLrc) && !empty($decodedLrc['lyric'])) {
                     file_put_contents($cache, $data);
                 }
             }
         } else {
-            $data = $API->lyric($id);
+            if (ExtraSources::isExtraSource($source)) {
+                $data = $EXTRA->lyric($source, $id, $songName, $songArtist);
+            } else {
+                $data = $API->lyric($id);
+                $dec = json_decode($data, true);
+                if ((!is_array($dec) || trim((string)(isset($dec['lyric']) ? $dec['lyric'] : '')) === '') && $songName !== '') {
+                    $fb = $EXTRA->lyricLrclib($songName, $songArtist);
+                    if ($fb['lyric'] !== '') {
+                        $data = json_encode($fb);
+                    }
+                }
+            }
         }
 
         echojson($data);
@@ -168,8 +225,8 @@ switch($types)   // 根据请求的 Api，执行相应操作
 
     case 'search':  // 搜索歌曲
         $s = getParam('name');  // 歌名
-        $limit = getParam('count', 20);  // 每页显示数量
-        $pages = getParam('pages', 1);  // 页码
+        $limit = max(1, min(100, (int)getParam('count', 20)));  // 每页显示数量
+        $pages = max(1, (int)getParam('pages', 1));  // 页码
         $filter_vip = getParam('filter_vip', 'true'); // 是否过滤 VIP 歌曲，默认过滤
 
         if(defined('CACHE_PATH')) {
@@ -178,21 +235,30 @@ switch($types)   // 根据请求的 Api，执行相应操作
             if(file_exists($cache)) {   // 缓存存在，则读取缓存
                 $data = file_get_contents($cache);
             } else {
-                $data = $API->search($s, [
-                    'page' => $pages,
-                    'limit' => $limit
-                ]);
+                if (ExtraSources::isExtraSource($source) || $source === 'tencent') {
+                    $data = $EXTRA->search($source, $s, $pages, $limit);
+                } else {
+                    $data = $API->search($s, [
+                        'page' => $pages,
+                        'limit' => $limit
+                    ]);
+                }
 
-                // 只缓存链接获取成功的歌曲
-                if(isset($data) && json_decode($data)) {
+                // 只缓存非空且合法的搜索结果
+                $decodedSearch = json_decode($data, true);
+                if(is_array($decodedSearch) && count($decodedSearch) > 0) {
                     file_put_contents($cache, $data);
                 }
             }
         } else {
-            $data = $API->search($s, [
-                'page' => $pages,
-                'limit' => $limit
-            ]);
+            if (ExtraSources::isExtraSource($source) || $source === 'tencent') {
+                $data = $EXTRA->search($source, $s, $pages, $limit);
+            } else {
+                $data = $API->search($s, [
+                    'page' => $pages,
+                    'limit' => $limit
+                ]);
+            }
         }
 
         // 根据付费标识过滤歌曲
@@ -233,16 +299,25 @@ switch($types)   // 根据请求的 Api，执行相应操作
 
     case 'comments':  // 获取评论
         $id = getParam('id');  // 歌曲id
-        $limit = getParam('count', 50);  // 每页显示数量
-        $pages = getParam('pages', 1);  // 页码
+        $limit = max(1, min(100, (int)getParam('count', 50)));  // 每页显示数量
+        $pages = max(1, (int)getParam('pages', 1));  // 页码
+
+        if (ExtraSources::isExtraSource($source) && $source !== 'gd_netease') {
+            echojson(json_encode(array('hot_comment' => array(), 'comment' => array())));
+            break;
+        }
+        $commentApi = ($source === 'gd_netease') ? (new Meting('netease'))->format(true) : $API;
+        if ($source === 'gd_netease' && $netease_cookie) {
+            $commentApi->cookie($netease_cookie);
+        }
 
         if(defined('CACHE_PATH')) {
-            $cache = CACHE_PATH.$source.'_'.$types.'_'.$id.'_'.$pages.'_'.$limit.'.json';
+            $cache = CACHE_PATH.$source.'_'.$types.'_'.md5($id).'_'.$pages.'_'.$limit.'.json';
 
             if(file_exists($cache)) {   // 缓存存在，则读取缓存
                 $data = file_get_contents($cache);
             } else {
-                $data = $API->comments($id, [
+                $data = $commentApi->comments($id, [
                     'page' => $pages,
                     'limit' => $limit
                 ]);
@@ -253,7 +328,7 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 }
             }
         } else {
-            $data = $API->comments($id, [
+            $data = $commentApi->comments($id, [
                 'page'  => $pages,
                 'limit' => $limit
             ]);
@@ -266,6 +341,22 @@ switch($types)   // 根据请求的 Api，执行相应操作
         $url = getParam('url');
         $name = getParam('name');
         $artist = getParam('artist');
+
+        // B 站流代理链接在容器内直接解析真实 CDN 地址下载，避免容器内自环访问与 SSRF 拦截
+        if (strpos($url, 'types=bili_stream') !== false) {
+            $parsedUrl = parse_url($url);
+            $qParams = array();
+            if (isset($parsedUrl['query'])) {
+                parse_str($parsedUrl['query'], $qParams);
+            }
+            $directBili = !empty($qParams['id']) ? $EXTRA->resolveBilibiliAudioUrl($qParams['id']) : '';
+            if ($directBili === '') {
+                echojson($DOWNLOAD->echojson(null, 'B站音轨解析失败'));
+                break;
+            }
+            $url = $directBili;
+            $DOWNLOAD = new Download('bilibili');
+        }
 
         $data = $DOWNLOAD->download($url, $name, $artist);
 

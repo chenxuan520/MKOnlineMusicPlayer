@@ -4,6 +4,17 @@
  * 编写：mengkun(https://mkblog.cn)
  * 时间：2018-3-11
  *************************************************/
+// HTML 转义，防止第三方音源标题/歌手/专辑触发 DOM XSS
+function mkEscapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 // 判断是否是移动设备
 var isMobile = {
     Android: function() {
@@ -289,7 +300,7 @@ $(function(){
                 $.ajax({
                     type: mkPlayer.method,
                     url: mkPlayer.api,
-                    data: "types=collections&action=check&id=" + music.id + "&source=" + music.source,
+                    data: "types=collections&action=check&id=" + encodeURIComponent(music.id) + "&source=" + encodeURIComponent(music.source),
                     dataType: mkPlayer.dataType,
                     success: function(jsonData) {
                         if (jsonData.success) {
@@ -610,9 +621,9 @@ function musicInfo(list, index) {
         }
         music = musicList[list].item[index];
     }
-    var tempStr = '<span class="info-title">歌名：</span>' + music.name +
-    '<br><span class="info-title">歌手：</span>' + music.artist +
-    '<br><span class="info-title">专辑：</span>' + music.album;
+    var tempStr = '<span class="info-title">歌名：</span>' + mkEscapeHtml(music.name) +
+    '<br><span class="info-title">歌手：</span>' + mkEscapeHtml(music.artist) +
+    '<br><span class="info-title">专辑：</span>' + mkEscapeHtml(music.album);
 
     // 判断该歌曲是否为当前实际播放的歌曲：以“正在播放”队列为准（musicList[1]）
     var curMusic = null;
@@ -648,8 +659,8 @@ function musicInfo(list, index) {
 
     // 仅移动端：从“右下角三个点”里提供收藏入口
     if (rem.isMobile) {
-        var infoSongId = (music && music.id !== undefined && music.id !== null) ? String(music.id) : '';
-        var infoSource = (music && music.source !== undefined && music.source !== null) ? String(music.source) : '';
+        var infoSongId = mkEscapeHtml((music && music.id !== undefined && music.id !== null) ? String(music.id) : '');
+        var infoSource = mkEscapeHtml((music && music.source !== undefined && music.source !== null) ? String(music.source) : '');
         tempStr += '<span style="margin-left: 10px" class="info-btn info-btn-collect" onclick="thisToggleCollect(this)" data-list="' + list + '" data-index="' + index + '" data-songid="' + infoSongId + '" data-source="' + infoSource + '">收藏</span>';
     }
 
@@ -657,8 +668,8 @@ function musicInfo(list, index) {
     // 该按钮单独占一行，避免在同一行被挤压换行导致显示难看
     // 注意：重载必须绑定到“正在播放”队列索引，避免来源列表与播放队列索引不一致导致串歌。
     if(isCurrent) {
-        var curSongId = (curMusic && curMusic.id !== undefined && curMusic.id !== null) ? String(curMusic.id) : '';
-        var curSource = (curMusic && curMusic.source !== undefined && curMusic.source !== null) ? String(curMusic.source) : '';
+        var curSongId = mkEscapeHtml((curMusic && curMusic.id !== undefined && curMusic.id !== null) ? String(curMusic.id) : '');
+        var curSource = mkEscapeHtml((curMusic && curMusic.source !== undefined && curMusic.source !== null) ? String(curMusic.source) : '');
         tempStr += '<br><span class="info-title">歌词：</span>' +
         '<span class="info-btn" onclick="thisReloadLyric(this)" data-list="1" data-index="' + rem.playid + '" data-songid="' + curSongId + '" data-source="' + curSource + '">重新加载歌词</span>';
     }
@@ -680,7 +691,7 @@ function musicInfo(list, index) {
             $.ajax({
                 type: mkPlayer.method,
                 url: mkPlayer.api,
-                data: "types=collections&action=check&id=" + music.id + "&source=" + music.source,
+                data: "types=collections&action=check&id=" + encodeURIComponent(music.id) + "&source=" + encodeURIComponent(music.source),
                 dataType: mkPlayer.dataType,
                 success: function(jsonData) {
                     if (!jsonData || !jsonData.success) return;
@@ -1086,13 +1097,14 @@ function settingsBox() {
 
 // 展现搜索弹窗
 function searchBox() {
+    var boxWidth = Math.min(440, $(window).width() - 24) + 'px';
     layer.open({
         type: 1,
         title: false, // 不显示标题
         shade: [0.25,,'#000'],    // 遮罩颜色深度
         shadeClose: true,
         offset: 'auto',
-        area: '360px',
+        area: boxWidth,
         success: function(){
             // 恢复上一次的输入
             $("#search-wd").focus().val(rem.wd);
@@ -1197,7 +1209,7 @@ function thisDownloadPic (obj) {
         $.ajax({
             type: mkPlayer.method,
             url: mkPlayer.api,
-            data: "types=pic&id=" + music.pic_id + "&source=" + music.source,
+            data: "types=pic&id=" + encodeURIComponent(music.pic_id) + "&source=" + encodeURIComponent(music.source),
             dataType: mkPlayer.dataType,
             success: function(jsonData){
                 if(mkPlayer.debug) {
@@ -1253,7 +1265,10 @@ function thisDownloadLrc (obj) {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=lyric&id=" + music.lyric_id + "&source=" + music.source,
+        data: "types=lyric&id=" + encodeURIComponent(music.lyric_id)
+            + "&source=" + encodeURIComponent(music.source)
+            + "&name=" + encodeURIComponent(music.name || '')
+            + "&artist=" + encodeURIComponent($.isArray(music.artist) ? music.artist.join('/') : (music.artist || '')),
         dataType: mkPlayer.dataType,
         success: function(jsonData){
             // 调试信息输出
@@ -1341,8 +1356,8 @@ function ajaxShare(music) {
         return;
     }
 
-    var tmpHtml = '<p>' + music.artist + ' - ' + music.name + ' 的外链地址为：</p>' +
-    '<input class="share-url" onmouseover="this.focus();this.select()" value="' + music.url + '">' +
+    var tmpHtml = '<p>' + mkEscapeHtml(music.artist) + ' - ' + mkEscapeHtml(music.name) + ' 的外链地址为：</p>' +
+    '<input class="share-url" onmouseover="this.focus();this.select()" value="' + mkEscapeHtml(music.url) + '">' +
     '<p class="share-tips">* 获取到的音乐外链有效期较短，请按需使用。</p>';
 
     layer.open({
@@ -1666,7 +1681,7 @@ function importCollections() {
                     $.ajax({
                         type: mkPlayer.method,
                         url: mkPlayer.api,
-                        data: "types=collections&action=check&id=" + song.id + "&source=" + song.source,
+                        data: "types=collections&action=check&id=" + encodeURIComponent(song.id) + "&source=" + encodeURIComponent(song.source),
                         dataType: mkPlayer.dataType,
                         success: function(checkData) {
                             if (!checkData.collected) {
@@ -1674,8 +1689,8 @@ function importCollections() {
                                 $.ajax({
                                     type: mkPlayer.method,
                                     url: mkPlayer.api,
-                                    data: "types=collections&action=add&id=" + song.id +
-                                          "&source=" + song.source +
+                                    data: "types=collections&action=add&id=" + encodeURIComponent(song.id) +
+                                          "&source=" + encodeURIComponent(song.source) +
                                           "&name=" + encodeURIComponent(song.name) +
                                           "&artist=" + encodeURIComponent(song.artist) +
                                           "&album=" + encodeURIComponent(song.album) +
@@ -1826,9 +1841,9 @@ function addItem(no, name, auth, album) {
     var html = '<div class="list-item" data-no="' + (no - 1) + '">' +
     '    <span class="list-num">' + no + '</span>' +
     '    <span class="list-mobile-menu"></span>' +
-    '    <span class="music-album">' + album + '</span>' +
-    '    <span class="auth-name">' + auth + '</span>' +
-    '    <span class="music-name">' + name + '</span>' +
+    '    <span class="music-album">' + mkEscapeHtml(album) + '</span>' +
+    '    <span class="auth-name">' + mkEscapeHtml(auth) + '</span>' +
+    '    <span class="music-name">' + mkEscapeHtml(name) + '</span>' +
     '</div>';
     rem.mainList.append(html);
 }
@@ -2869,7 +2884,7 @@ function toggleCollection(music) {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=collections&action=check&id=" + music.id + "&source=" + music.source,
+        data: "types=collections&action=check&id=" + encodeURIComponent(music.id) + "&source=" + encodeURIComponent(music.source),
         dataType: mkPlayer.dataType,
         success: function(jsonData) {
             var action = jsonData.collected ? 'remove' : 'add';
@@ -2878,8 +2893,8 @@ function toggleCollection(music) {
                 type: mkPlayer.method,
                 url: mkPlayer.api,
                 data: "types=collections&action=" + action +
-                      "&id=" + music.id +
-                      "&source=" + music.source +
+                      "&id=" + encodeURIComponent(music.id) +
+                      "&source=" + encodeURIComponent(music.source) +
                       "&name=" + encodeURIComponent(music.name) +
                       "&artist=" + encodeURIComponent(music.artist) +
                       "&album=" + encodeURIComponent(music.album) +
@@ -2929,8 +2944,8 @@ function checkRemovedAndRecord(music) {
             type: mkPlayer.method,
             url: mkPlayer.api,
             data: "types=collections&action=removed_add" +
-                  "&id=" + music.id +
-                  "&source=" + music.source +
+                  "&id=" + encodeURIComponent(music.id) +
+                  "&source=" + encodeURIComponent(music.source) +
                   "&name=" + encodeURIComponent(music.name || '') +
                   "&artist=" + encodeURIComponent($.isArray(music.artist) ? music.artist[0] : (music.artist || '')) +
                   "&album=" + encodeURIComponent(music.album || '') +
@@ -2961,8 +2976,8 @@ function removeCollectionItem(music, options) {
         type: mkPlayer.method,
         url: mkPlayer.api,
         data: "types=collections&action=remove" +
-              "&id=" + music.id +
-              "&source=" + music.source +
+              "&id=" + encodeURIComponent(music.id) +
+              "&source=" + encodeURIComponent(music.source) +
               (options.reason ? "&reason=" + encodeURIComponent(options.reason) : ''),
         dataType: mkPlayer.dataType,
         success: function(jsonData) {
@@ -3327,7 +3342,7 @@ function removedRestoreSong(index) {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=collections&action=removed_restore&id=" + m.id + "&source=" + m.source,
+        data: "types=collections&action=removed_restore&id=" + encodeURIComponent(m.id) + "&source=" + encodeURIComponent(m.source),
         dataType: mkPlayer.dataType,
         success: function(jsonData) {
             layer.msg(jsonData.message || '已恢复到收藏');
@@ -3356,7 +3371,7 @@ function removedRemoveSong(index) {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=collections&action=removed_remove&id=" + m.id + "&source=" + m.source,
+        data: "types=collections&action=removed_remove&id=" + encodeURIComponent(m.id) + "&source=" + encodeURIComponent(m.source),
         dataType: mkPlayer.dataType,
         success: function(jsonData) {
             if (jsonData.success) {
@@ -3446,7 +3461,7 @@ function comments(obj) {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=comments&id=" + obj.id + "&source=" + obj.source + "&count=100",
+        data: "types=comments&id=" + encodeURIComponent(obj.id) + "&source=" + encodeURIComponent(obj.source) + "&count=100",
         dataType: mkPlayer.dataType,
         success: function(jsonData){
             // 检查这个响应是否仍然有效（即，用户没有在加载期间切换到其他歌曲）
@@ -3498,14 +3513,18 @@ function comments(obj) {
             }
 
             // 更新顶部链接，但不添加跳转功能（仅用于显示）
-            if (obj.source === 'netease') {
-                $(".banner_text a").attr("href", "https://music.163.com/#/song?id="+obj.id+"#comment-box");
+            if (obj.source === 'netease' || obj.source === 'gd_netease') {
+                $(".banner_text a").attr("href", "https://music.163.com/#/song?id="+encodeURIComponent(obj.id)+"#comment-box");
             } else if (obj.source === 'kugou') {
-                $(".banner_text a").attr("href", "https://www.kugou.com/song/#hash="+obj.id);
+                $(".banner_text a").attr("href", "https://www.kugou.com/song/#hash="+encodeURIComponent(obj.id));
             } else if (obj.source === 'tencent') {
-                $(".banner_text a").attr("href", "https://y.qq.com/n/yqq/song/"+obj.id+".html#comment_box");
+                $(".banner_text a").attr("href", "https://y.qq.com/n/yqq/song/"+encodeURIComponent(obj.id)+".html#comment_box");
+            } else if (obj.source === 'bilibili') {
+                $(".banner_text a").attr("href", "https://www.bilibili.com/video/"+encodeURIComponent(obj.id));
+            } else if (obj.source === 'kuwo') {
+                $(".banner_text a").attr("href", "https://www.kuwo.cn/play_detail/"+encodeURIComponent(obj.id));
             } else if (obj.source === 'xiami') {
-                $(".banner_text a").attr("href", "https://www.xiami.com/song/"+obj.id+"#comments");
+                $(".banner_text a").attr("href", "https://www.xiami.com/song/"+encodeURIComponent(obj.id)+"#comments");
             } else if (obj.source === 'baidu') {
 
             }

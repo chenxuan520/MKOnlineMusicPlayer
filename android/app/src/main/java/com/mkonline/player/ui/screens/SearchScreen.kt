@@ -2,11 +2,13 @@ package com.mkonline.player.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
@@ -45,6 +47,8 @@ import com.mkonline.player.ui.components.SongActionDialog
 import com.mkonline.player.ui.components.SongRow
 import com.mkonline.player.ui.components.rememberSongActions
 import com.mkonline.player.util.Downloads
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** 搜索状态进程级缓存：切换 Tab 时保留已搜到的结果。 */
@@ -69,7 +73,16 @@ private object SearchHolder {
 /** 登出/切换服务器时清理进程级搜索缓存，避免跨会话泄漏旧结果。 */
 fun clearSearchCache() = SearchHolder.reset()
 
-private val sources = listOf("netease" to "网易云", "kugou" to "酷狗", "tencent" to "QQ音乐")
+private val sources = listOf(
+    "netease" to "网易云",
+    "joox" to "JOOX",
+    "gd_netease" to "网易云·GD",
+    "kuwo" to "酷我",
+    "bilibili" to "B站",
+    "kugou" to "酷狗",
+    "tencent" to "QQ音乐",
+    "audius" to "Audius",
+)
 
 @Composable
 fun SearchScreen(
@@ -90,12 +103,13 @@ fun SearchScreen(
     var loading by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(SearchHolder.searched) }
     var hasMore by remember { mutableStateOf(SearchHolder.hasMore) }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
     val (actionSong, setActionSong) = rememberSongActions()
 
     fun doSearch(reset: Boolean) {
-        if (loading) return
         if (reset) {
             if (keyword.isBlank()) return
+            searchJob?.cancel()
             SearchHolder.keyword = keyword
             SearchHolder.source = source
             results.clear()
@@ -104,10 +118,13 @@ fun SearchScreen(
             SearchHolder.searched = false
             searched = false
             hasMore = false
+        } else if (loading) {
+            return
         }
         loading = true
         SearchHolder.loading = true
-        scope.launch {
+        lateinit var currentJob: Job
+        currentJob = scope.launch {
             if (reset) listState.scrollToItem(0)
             val page = SearchHolder.page
             try {
@@ -125,12 +142,16 @@ fun SearchScreen(
                 searched = true
                 hasMore = SearchHolder.hasMore
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 pm.toast(e.message ?: "搜索失败")
             } finally {
-                loading = false
-                SearchHolder.loading = false
+                if (searchJob == currentJob) {
+                    loading = false
+                    SearchHolder.loading = false
+                }
             }
         }
+        searchJob = currentJob
     }
 
     // 滚到接近底部自动加载下一页
@@ -146,20 +167,21 @@ fun SearchScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            sources.forEach { (id, label) ->
+            items(sources, key = { it.first }) { (id, label) ->
                 FilterChip(
                     selected = source == id,
                     onClick = {
                         source = id
                         SearchHolder.source = id
-                        if (SearchHolder.searched) doSearch(true)
+                        if (keyword.isNotBlank() && (SearchHolder.searched || results.isNotEmpty())) {
+                            doSearch(true)
+                        }
                     },
                     label = { Text(label) },
                 )
@@ -204,13 +226,13 @@ fun SearchScreen(
         } else if (results.isEmpty() && !searched && !loading) {
             EmptyHint("输入关键词开始搜索")
         } else {
+            val currentSong by pm.currentSong.collectAsState()
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(results.size) { i ->
                     val song = results[i]
-                    val currentSong by pm.currentSong.collectAsState()
                     SongRow(
                         song = song,
                         playing = currentSong?.key == song.key,

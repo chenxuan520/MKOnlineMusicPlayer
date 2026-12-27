@@ -6,14 +6,23 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class ApiException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/** 解析出的可播放音频流（含 B 站等音源所需的自定义请求头，如 Referer）。 */
+data class ResolvedStream(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val resolvedSource: String = "",
+)
 
 /**
  * 统一数据访问层：支持双运行模式无缝切换：
@@ -46,7 +55,18 @@ class Api(private val prefs: Prefs) {
         .readTimeout(6, TimeUnit.SECONDS)
         .build()
 
-    private val direct = DirectMeting(client) { settings().neteaseCookie }
+    private val direct = DirectMeting(
+        client = client,
+        neteaseCookie = { settings().neteaseCookie },
+        gdApiUrl = { settings().gdApiUrl },
+    )
+
+    /** 自动换源兜底专用短超时直连实例，避免切歌加载在多源超时时长时间阻塞。 */
+    private val fallbackDirect = DirectMeting(
+        client = probeClient,
+        neteaseCookie = { settings().neteaseCookie },
+        gdApiUrl = { settings().gdApiUrl },
+    )
 
     /** 串行化服务端 collections.json / removed.json 写操作，避免 api.php 无文件锁时并发写覆盖。 */
     private val serverWriteMutex = Mutex()
@@ -57,15 +77,21 @@ class Api(private val prefs: Prefs) {
     private fun endpoint(): String {
         var base = settings().serverUrl.trim().trimEnd('/')
         if (base.isEmpty()) throw ApiException("请先在设置中填写服务器地址")
-        if (!base.startsWith("http://") && !base.startsWith("https://")) base = "http://$base"
-        return if (base.endsWith(".php")) base else "$base/api.php"
+        if (!base.startsWith("http://", ignoreCase = true) && !base.startsWith("https://", ignoreCase = true)) {
+            base = "http://$base"
+        }
+        return if (base.endsWith(".php", ignoreCase = true)) base else "$base/api.php"
     }
 
     /** 推荐服务域名：优先独立配置，否则在服务端模式下回落为 API 服务器 origin。 */
     private fun recommendOrigin(): String {
         val custom = settings().recommendDomain.trim().trimEnd('/')
         if (custom.isNotEmpty()) {
-            return if (custom.startsWith("http://") || custom.startsWith("https://")) custom else "https://$custom"
+            return if (custom.startsWith("http://", ignoreCase = true) || custom.startsWith("https://", ignoreCase = true)) {
+                custom
+            } else {
+                "https://$custom"
+            }
         }
         if (isDirect) throw ApiException("直连模式下请先在设置中填写推荐服务域名")
         val ep = endpoint()
@@ -83,11 +109,11 @@ class Api(private val prefs: Prefs) {
     // ---------- 基础请求 ----------
 
     /** 同步 POST 表单，返回 body 字符串，供协程与 ExoPlayer 加载线程（ResolvingDataSource）共用。 */
-    private fun postBlocking(params: Map<String, String>): String {
+    private fun postBlocking(params: Map<String, String>, httpClient: OkHttpClient = client): String {
         val b = FormBody.Builder()
         params.forEach { (k, v) -> b.add(k, v) }
         val req = Request.Builder().url(endpoint()).post(b.build()).build()
-        client.newCall(req).execute().use { resp ->
+        httpClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}")
             return body
@@ -112,30 +138,45 @@ class Api(private val prefs: Prefs) {
         keyword: String, source: String, page: Int = 1,
         count: Int = 20, filterVip: Boolean = true,
     ): List<Song> = withContext(Dispatchers.IO) {
-        if (isDirect) {
-            return@withContext direct.search(keyword, source, page, count, filterVip)
-        }
-        val body = postBlocking(
-            mapOf(
-                "types" to "search", "name" to keyword, "source" to source,
-                "pages" to page.toString(), "count" to count.toString(),
-                "filter_vip" to filterVip.toString(),
-            )
-        )
-        runCatching { org.json.JSONArray(body) }
-            .getOrElse { throw ApiException("搜索结果格式错误") }
-            .songList(Song::fromSearchJson)
+        searchBlocking(keyword, source, page, count, filterVip)
     }
 
     // ---------- 播放地址 ----------
 
     /** 原始 url 结果；空串表示取不到。 */
-    private fun rawUrlBlocking(source: String, id: String): String {
+    private fun rawUrlBlocking(source: String, id: String, fast: Boolean = false): String {
         if (isDirect) {
-            return direct.url(source, id)
+            return (if (fast) fallbackDirect else direct).url(source, id)
         }
-        val o = jsonObject(postBlocking(mapOf("types" to "url", "id" to id, "source" to source)))
-        return o.jsonStr("url")
+        val o = jsonObject(
+            postBlocking(
+                mapOf("types" to "url", "id" to id, "source" to source),
+                httpClient = if (fast) probeClient else client,
+            )
+        )
+        return resolveRelativeServerUrl(o.jsonStr("url"))
+    }
+
+    /** 兼容服务端返回相对路径（如 api.php?types=bili_stream&id=...）。 */
+    private fun resolveRelativeServerUrl(raw: String): String {
+        val u = raw.trim()
+        if (u.isEmpty()) return ""
+        if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+            return u
+        }
+        val base = runCatching { endpoint().toHttpUrlOrNull() }.getOrNull() ?: return u
+        return base.resolve(u)?.toString() ?: u
+    }
+
+    /** 按音源和目标 CDN 补齐播放/下载/探活所需的请求头（B 站 CDN 强校验 Referer + 桌面 UA）。 */
+    fun streamHeadersFor(source: String, url: String): Map<String, String> {
+        if (DirectMeting.isBilibiliCdnUrl(url) || (isDirect && source == "bilibili")) {
+            return mapOf(
+                "Referer" to "https://www.bilibili.com/",
+                "User-Agent" to DirectMeting.DESKTOP_UA,
+            )
+        }
+        return emptyMap()
     }
 
     /**
@@ -156,26 +197,157 @@ class Api(private val prefs: Prefs) {
         return url
     }
 
+    private fun probeUrlBlocking(url: String, headers: Map<String, String> = emptyMap()): Boolean {
+        if (url.isEmpty()) return false
+        return runCatching {
+            val req = Request.Builder().url(url)
+                .header("Range", "bytes=0-0")
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
+                .apply { headers.forEach { (k, v) -> header(k, v) } }
+                .build()
+            probeClient.newCall(req).execute().use { resp ->
+                if (resp.code !in 200..399) return@use false
+                val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                // 排除重定向到网页错误页（如网易云 outer/url 下架跳转 404/text/html）
+                !ct.startsWith("text/html")
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 解析实际播放流（供 ExoPlayer / 下载使用）：
+     * 1. 先按歌曲自身 source 解析；
+     * 2. 若开启「播放失败自动换源」且主源无可用直链（或网易云仅回落到 outer/url 且探活失败），
+     *    按 joox → kuwo → bilibili 顺序跨源搜同名歌兜底。
+     */
+    fun resolvePlayableStreamBlocking(
+        source: String,
+        id: String,
+        name: String = "",
+        artist: String = "",
+    ): ResolvedStream? {
+        val rawPrimary = runCatching { rawUrlBlocking(source, id) }.getOrDefault("")
+        var primary = rawPrimary
+        var isNeteaseOuterFallback = false
+        if (source == "netease") {
+            if (primary.isEmpty()) {
+                primary = "https://music.163.com/song/media/outer/url?id=$id.mp3"
+                isNeteaseOuterFallback = true
+            } else {
+                primary = primary.replace("m7c.music.", "m7.music.").replace("m8c.music.", "m8.music.")
+            }
+        }
+
+        if (primary.isNotEmpty() && !isNeteaseOuterFallback) {
+            return ResolvedStream(primary, streamHeadersFor(source, primary), source)
+        }
+        if (isNeteaseOuterFallback) {
+            val hdr = streamHeadersFor(source, primary)
+            if (!settings().autoFallbackSource || name.isBlank() || probeUrlBlocking(primary, hdr)) {
+                return ResolvedStream(primary, hdr, source)
+            }
+        }
+
+        if (settings().autoFallbackSource && name.isNotBlank()) {
+            val fallback = tryFallbackStreamBlocking(source, name, artist)
+            if (fallback != null) return fallback
+        }
+
+        return if (primary.isNotEmpty()) {
+            ResolvedStream(primary, streamHeadersFor(source, primary), source)
+        } else {
+            null
+        }
+    }
+
+    private fun tryFallbackStreamBlocking(
+        failedSource: String,
+        name: String,
+        artist: String,
+    ): ResolvedStream? {
+        val cleanName = DirectMeting.cleanTitleForLyric(name).ifEmpty { name.trim() }
+        if (cleanName.isEmpty()) return null
+        val query = "$cleanName ${artist.trim()}".trim()
+        val normTarget = normalizeMatchKey(cleanName)
+        val fallbackSources = listOf("joox", "kuwo", "bilibili").filter { it != failedSource }
+
+        for (candSource in fallbackSources) {
+            val candidates = runCatching {
+                searchBlocking(query, candSource, page = 1, count = 5, filterVip = false, fast = true)
+            }.getOrDefault(emptyList())
+            if (candidates.isEmpty()) continue
+
+            val ordered = candidates.sortedByDescending { cand ->
+                val n = normalizeMatchKey(cand.name)
+                when {
+                    n == normTarget -> 3
+                    n.contains(normTarget) || normTarget.contains(n) -> 2
+                    else -> 1
+                }
+            }
+            for (cand in ordered.take(2)) {
+                val candUrl = runCatching {
+                    rawUrlBlocking(candSource, cand.urlId.ifEmpty { cand.id }, fast = true)
+                }.getOrDefault("")
+                if (candUrl.isEmpty()) continue
+                val headers = streamHeadersFor(candSource, candUrl)
+                if (probeUrlBlocking(candUrl, headers)) {
+                    return ResolvedStream(candUrl, headers, candSource)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun searchBlocking(
+        keyword: String,
+        source: String,
+        page: Int,
+        count: Int,
+        filterVip: Boolean,
+        fast: Boolean = false,
+    ): List<Song> {
+        if (isDirect) {
+            return (if (fast) fallbackDirect else direct).search(keyword, source, page, count, filterVip)
+        }
+        val body = postBlocking(
+            mapOf(
+                "types" to "search", "name" to keyword, "source" to source,
+                "pages" to page.toString(), "count" to count.toString(),
+                "filter_vip" to filterVip.toString(),
+            ),
+            httpClient = if (fast) probeClient else client,
+        )
+        return runCatching { org.json.JSONArray(body) }
+            .getOrElse { throw ApiException("搜索结果格式错误") }
+            .songList(Song::fromSearchJson)
+    }
+
+    private fun normalizeMatchKey(text: String): String =
+        text.lowercase(Locale.US).replace(Regex("""[\s\-_()（）【】\[\]《》'"]+"""), "")
+
     suspend fun songUrl(song: Song): String {
         if (song.url.isNotEmpty()) return song.url
         return withContext(Dispatchers.IO) { songUrlBlocking(song.source, song.id.ifEmpty { song.urlId }) }
     }
 
+    suspend fun resolvePlayableStream(song: Song): ResolvedStream? {
+        if (song.url.isNotEmpty()) {
+            return ResolvedStream(song.url, streamHeadersFor(song.source, song.url), song.source)
+        }
+        return withContext(Dispatchers.IO) {
+            resolvePlayableStreamBlocking(song.source, song.id.ifEmpty { song.urlId }, song.name, song.artist)
+        }
+    }
+
     /**
-     * 收藏有效性探测：新鲜解析播放地址（不走 song.url 短路）后，对 CDN 真实发
+     * 收藏有效性探测：新鲜解析播放地址（不走 song.url 短路、不走自动换源）后，对 CDN 真实发
      * Range GET 验证可达（跟随重定向），避免“API 返回了链接但实际 403/404”的误报。
      */
     suspend fun probePlayable(song: Song): Boolean = withContext(Dispatchers.IO) {
         val url = songUrlBlocking(song.source, song.id.ifEmpty { song.urlId })
         if (url.isEmpty()) return@withContext false
-        runCatching {
-            probeClient.newCall(
-                Request.Builder().url(url)
-                    .header("Range", "bytes=0-0")
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
-                    .build()
-            ).execute().use { it.code in 200..399 }
-        }.getOrDefault(false)
+        probeUrlBlocking(url, streamHeadersFor(song.source, url))
     }
 
     // ---------- 封面 ----------
@@ -202,14 +374,23 @@ class Api(private val prefs: Prefs) {
     /** @return lyric 原文与翻译；两者皆空返回 null。 */
     suspend fun lyric(song: Song): Pair<String, String>? {
         val id = song.lyricId.ifEmpty { song.id }
-        if (id.isEmpty()) return null
+        if (id.isEmpty() && song.name.isBlank()) return null
         return withContext(Dispatchers.IO) {
             runCatching {
                 if (isDirect) {
-                    direct.lyric(song.source, id)
+                    val primary = if (id.isNotEmpty()) direct.lyric(song.source, id) else null
+                    primary ?: direct.lyricLrclib(song.name, song.artist)
                 } else {
                     val o = jsonObject(
-                        postBlocking(mapOf("types" to "lyric", "id" to id, "source" to song.source))
+                        postBlocking(
+                            mapOf(
+                                "types" to "lyric",
+                                "id" to id,
+                                "source" to song.source,
+                                "name" to song.name,
+                                "artist" to song.artist,
+                            )
+                        )
                     )
                     val lrc = o.jsonStr("lyric")
                     val tlyric = o.jsonStr("tlyric")
@@ -479,19 +660,21 @@ class Api(private val prefs: Prefs) {
      * - 服务端模式：经 api.php(types=download) 由服务端中转缓存
      * - 直连模式：直接返回解析出的 CDN 播放地址
      */
-    suspend fun download(song: Song, playUrl: String): String = withContext(Dispatchers.IO) {
-        if (isDirect) return@withContext playUrl
-        val o = jsonObject(
-            postBlocking(
-                mapOf(
-                    "types" to "download", "url" to playUrl, "name" to song.name,
-                    "artist" to song.artist, "source" to song.source,
+    suspend fun download(song: Song, playUrl: String, sourceOverride: String = ""): String =
+        withContext(Dispatchers.IO) {
+            if (isDirect) return@withContext playUrl
+            val effectiveSource = sourceOverride.ifEmpty { song.source }
+            val o = jsonObject(
+                postBlocking(
+                    mapOf(
+                        "types" to "download", "url" to playUrl, "name" to song.name,
+                        "artist" to song.artist, "source" to effectiveSource,
+                    )
                 )
             )
-        )
-        if (o.optInt("code") == 1 && o.jsonStr("url").isNotEmpty()) o.jsonStr("url")
-        else throw ApiException(o.jsonStr("msg").ifEmpty { "下载失败" })
-    }
+            if (o.optInt("code") == 1 && o.jsonStr("url").isNotEmpty()) o.jsonStr("url")
+            else throw ApiException(o.jsonStr("msg").ifEmpty { "下载失败" })
+        }
 
     // ---------- 智能推荐 ----------
 

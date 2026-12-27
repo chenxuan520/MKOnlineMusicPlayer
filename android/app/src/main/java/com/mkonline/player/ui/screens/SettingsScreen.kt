@@ -46,6 +46,9 @@ fun SettingsScreen(container: AppContainer) {
     var neteaseCookie by remember(settings.neteaseCookie) {
         mutableStateOf(settings.neteaseCookie)
     }
+    var gdApiUrl by remember(settings.gdApiUrl) {
+        mutableStateOf(settings.gdApiUrl)
+    }
     var recommendDomain by remember(settings.recommendDomain) {
         mutableStateOf(settings.recommendDomain)
     }
@@ -91,9 +94,9 @@ fun SettingsScreen(container: AppContainer) {
         )
         Text(
             if (settings.appMode == AppMode.DIRECT) {
-                "当前为直连模式（免服务端）：端上直连网易云/酷狗/QQ 音源，收藏与清除记录保存在本机。"
+                "当前为直连模式（免服务端）：端上直连网易云 / JOOX / 酷我 / B站 / 酷狗 / QQ / Audius 多音源，收藏与清除记录保存在本机。"
             } else {
-                "当前为服务端模式：通过 api.php 代理音源，收藏与清除记录保存在服务端并与 Web 端同步。"
+                "当前为服务端模式：通过 api.php 代理多音源，收藏与清除记录保存在服务端并与 Web 端同步。"
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -136,6 +139,35 @@ fun SettingsScreen(container: AppContainer) {
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("保存网易云 Cookie") }
+
+            OutlinedTextField(
+                value = gdApiUrl,
+                onValueChange = { gdApiUrl = it },
+                label = { Text("第三方聚合 API（GD 兼容，直连模式生效）") },
+                placeholder = { Text("留空默认 ${DirectMeting.DEFAULT_GD_API_URL}") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(
+                onClick = {
+                    val raw = gdApiUrl.trim()
+                    if (raw.isEmpty()) {
+                        gdApiUrl = ""
+                        container.prefs.update { it.copy(gdApiUrl = "") }
+                        pm.toast("已恢复默认第三方聚合 API")
+                    } else {
+                        val clean = DirectMeting.sanitizeGdApiUrl(raw)
+                        if (clean.isEmpty()) {
+                            pm.toast("地址格式不正确，请输入合法的 http(s) 地址")
+                        } else {
+                            gdApiUrl = clean
+                            container.prefs.update { it.copy(gdApiUrl = clean) }
+                            pm.toast("已保存第三方聚合 API")
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("保存第三方聚合 API") }
         }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
@@ -237,6 +269,11 @@ fun SettingsScreen(container: AppContainer) {
 
         // 播放
         SectionTitle("播放")
+        SwitchRow(
+            label = "播放失败自动换源（JOOX / 酷我 / B站）",
+            checked = settings.autoFallbackSource,
+            onCheckedChange = { v -> container.prefs.update { it.copy(autoFallbackSource = v) } },
+        )
         SwitchRow(
             label = "VIP 过滤（搜索与推荐）",
             checked = settings.filterVip,

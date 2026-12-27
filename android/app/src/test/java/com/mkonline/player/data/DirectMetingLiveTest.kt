@@ -82,4 +82,49 @@ class DirectMetingLiveTest {
         assertTrue("Kugou playUrl should not be empty", playUrl.startsWith("http"))
         assertTrue("Kugou song should be CDN playable", api.probePlayable(first))
     }
+
+    @Test
+    fun jooxKuwoAudiusTencentAndBilibiliLive() = runBlocking {
+        // 1) JOOX (GD Studio)
+        val joox = api.search("晴天", source = "joox", page = 1, count = 3, filterVip = false)
+        println("JOOX count=${joox.size}, first=${joox.firstOrNull()}")
+        assertTrue("JOOX search should return songs", joox.isNotEmpty())
+        val jUrl = api.songUrl(joox.first())
+        println("JOOX url=$jUrl")
+        assertTrue("JOOX url should be https", jUrl.startsWith("https://"))
+        assertTrue("JOOX song should be playable", api.probePlayable(joox.first()))
+        val jLrc = api.lyric(joox.first())
+        assertTrue("JOOX lyric should not be empty", jLrc != null && jLrc.first.isNotBlank())
+
+        // 2) Kuwo
+        val kuwo = api.search("稻香", source = "kuwo", page = 1, count = 5, filterVip = false)
+        println("Kuwo count=${kuwo.size}, first=${kuwo.firstOrNull()}")
+        assertTrue("Kuwo search should return songs", kuwo.isNotEmpty())
+        val kUrl = api.songUrl(kuwo.first())
+        println("Kuwo url=$kUrl")
+        assertTrue("Kuwo url should start with http", kUrl.startsWith("http"))
+        assertTrue("Kuwo song should be playable", api.probePlayable(kuwo.first()))
+
+        // 3) Bilibili (search + pagelist/playurl + Referer probe + LRCLIB fallback)
+        val bili = api.search("晴天 周杰伦", source = "bilibili", page = 1, count = 3, filterVip = false)
+        println("Bili count=${bili.size}, first=${bili.firstOrNull()}")
+        assertTrue("Bilibili search should return videos", bili.isNotEmpty())
+        val bUrl = api.songUrl(bili.first())
+        println("Bili url=${bUrl.take(80)}")
+        assertTrue("Bilibili dash audio url should not be empty", bUrl.startsWith("http"))
+        assertTrue("Bilibili audio should be playable with Referer", api.probePlayable(bili.first()))
+        val bLrc = api.lyric(bili.first())
+        println("Bili LRCLIB lyric len=${bLrc?.first?.length ?: 0}")
+
+        // 4) Audius
+        val audius = api.search("lofi", source = "audius", page = 1, count = 3, filterVip = false)
+        println("Audius count=${audius.size}, first=${audius.firstOrNull()}")
+        assertTrue("Audius search should return tracks", audius.isNotEmpty())
+        assertTrue("Audius stream should be playable", api.probePlayable(audius.first()))
+
+        // 5) Tencent (fixed musicu.fcg search)
+        val qq = api.search("稻香", source = "tencent", page = 1, count = 5, filterVip = false)
+        println("Tencent musicu count=${qq.size}, first=${qq.firstOrNull()}")
+        assertTrue("Tencent musicu search should return songs", qq.isNotEmpty())
+    }
 }

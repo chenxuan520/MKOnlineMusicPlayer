@@ -23,12 +23,13 @@ import kotlin.random.Random
 
 /**
  * 客户端直连音源实现（免服务端模式）：
- * 移植自仓库内 plugns/Meting.php 的 netease / tencent / kugou 三大音源逻辑及 api.php 的 VIP 过滤，
- * 直接通过 OkHttp 与上游音乐平台通信，无需自建 api.php 后端。
+ * 支持网易云、JOOX（GD 音乐台）、网易云·GD 镜像、酷我、B 站音频、酷狗、QQ 音乐、Audius 多音源直连，
+ * 以及 LRCLIB 开源同步歌词兜底，无需自建 api.php 后端即可使用。
  */
 internal class DirectMeting(
     private val client: OkHttpClient,
     private val neteaseCookie: () -> String,
+    private val gdApiUrl: () -> String = { "" },
 ) {
     private val secureRandom = SecureRandom()
 
@@ -44,15 +45,124 @@ internal class DirectMeting(
         private const val DEFAULT_TENCENT_COOKIE =
             "pgv_pvi=22038528; pgv_si=s3156287488; pgv_pvid=5535248600; yplayer_open=1; ts_last=y.qq.com/portal/player.html; ts_uid=4847550686; yq_index=0; qqmusic_fromtag=66; player_exist=1"
 
+        const val DEFAULT_GD_API_URL = "https://music-api.gdstudio.xyz/api.php"
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
         private val PIC_ID_REGEX = Regex("""/(\d+)\.""")
         private val QQ_DATA_ID_REGEX = Regex("data-id=\"(\\d+?)\"")
         private val NEWLINE_REGEX = Regex("""[\r\n]+""")
+        private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+        private val NUMERIC_ENTITY_REGEX = Regex("""&#(\d+);""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val BVID_REGEX = Regex("""^BV[0-9A-Za-z]{10}$""")
+        private val DIGITS_REGEX = Regex("""^\d+$""")
+        private val AUDIUS_ID_REGEX = Regex("""^[0-9A-Za-z_-]+$""")
+        private val BOOK_TITLE_REGEX = Regex("""《([^》]+)》""")
+        private val BRACKET_NOISE_REGEX = Regex("""【[^】]*】|\[[^\]]*]|\([^)]*\)|（[^）]*）""")
+
+        private val BILI_CDN_SUFFIXES = listOf(
+            ".bilivideo.com",
+            ".bilivideo.cn",
+            ".bilivideo.net",
+            ".hdslb.com",
+        )
 
         /** 清理 Cookie 等 HTTP Header 中的换行与非可见 ASCII 字符，避免 OkHttp 抛 IllegalArgumentException。 */
         fun sanitizeHeaderValue(raw: String): String =
             NEWLINE_REGEX.replace(raw.trim(), "; ")
                 .filter { it == '\t' || it in '\u0020'..'\u007E' }
                 .trim()
+
+        /** 规范化自定义 GD 音乐台兼容 API 地址，空值回落默认公益地址。 */
+        fun sanitizeGdApiUrl(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return ""
+            val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+            return withScheme.toHttpUrlOrNull()?.toString() ?: ""
+        }
+
+        fun isBilibiliCdnUrl(url: String): Boolean {
+            val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return false
+            return BILI_CDN_SUFFIXES.any { host.endsWith(it) }
+        }
+
+        /** 将酷我单引号伪 JSON 安全转为标准 JSON，避免英文撇号（如 Don't）解析失败。 */
+        internal fun kuwoSingleQuotedToJson(raw: String): String {
+            val out = StringBuilder(raw.length + 32)
+            var inStr = false
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                if (inStr) {
+                    if (ch == '\\' && i + 1 < raw.length) {
+                        val next = raw[i + 1]
+                        if (next == '\'') out.append('\'') else {
+                            out.append('\\')
+                            out.append(next)
+                        }
+                        i += 2
+                        continue
+                    }
+                    when (ch) {
+                        '\'' -> {
+                            var j = i + 1
+                            while (j < raw.length && raw[j].isWhitespace()) j++
+                            val nextCh = if (j < raw.length) raw[j] else '\u0000'
+                            if (nextCh == '\u0000' || nextCh == ',' || nextCh == ':' || nextCh == '}' || nextCh == ']') {
+                                inStr = false
+                                out.append('"')
+                            } else {
+                                out.append('\'')
+                            }
+                        }
+                        '"' -> out.append("\\\"")
+                        else -> if (ch < '\u0020') out.append(' ') else out.append(ch)
+                    }
+                } else {
+                    if (ch == '\'') {
+                        inStr = true
+                        out.append('"')
+                    } else {
+                        out.append(ch)
+                    }
+                }
+                i++
+            }
+            return out.toString()
+        }
+
+        internal fun decodeHtmlEntities(raw: String): String {
+            var s = HTML_TAG_REGEX.replace(raw, "")
+                .replace("\\\\u0026", "&")
+                .replace("\\u0026", "&")
+                .replace("\\/", "/")
+                .replace("&nbsp;", " ")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&#x27;", "'")
+                .replace("\u00A0", " ")
+            s = NUMERIC_ENTITY_REGEX.replace(s) { m ->
+                val cp = m.groupValues[1].toIntOrNull()
+                if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else ""
+            }
+            return WHITESPACE_REGEX.replace(s, " ").trim()
+        }
+
+        internal fun cleanTitleForLyric(title: String): String {
+            val trimmed = title.trim()
+            BOOK_TITLE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                return it
+            }
+            return WHITESPACE_REGEX.replace(BRACKET_NOISE_REGEX.replace(trimmed, " "), " ").trim()
+        }
     }
 
     private data class TencentQuality(
@@ -71,12 +181,22 @@ internal class DirectMeting(
         count: Int,
         filterVip: Boolean,
     ): List<Song> = when (source) {
+        "joox" -> searchGd("joox", "joox", keyword, page, count)
+        "gd_netease" -> searchGd("netease", "gd_netease", keyword, page, count)
+        "kuwo" -> searchKuwo(keyword, page, count)
+        "bilibili" -> searchBilibili(keyword, page, count)
+        "audius" -> searchAudius(keyword, page, count)
         "tencent" -> searchTencent(keyword, page, count, filterVip)
         "kugou" -> searchKugou(keyword, page, count, filterVip)
         else -> searchNetease(keyword, page, count, filterVip)
     }
 
     fun url(source: String, id: String, br: Int = 320): String = when (source) {
+        "joox" -> urlGd("joox", id, br)
+        "gd_netease" -> urlGd("netease", id, br)
+        "kuwo" -> urlKuwo(id)
+        "bilibili" -> urlBilibili(id)
+        "audius" -> urlAudius(id)
         "tencent" -> urlTencent(id, br)
         "kugou" -> urlKugou(id, br)
         else -> urlNetease(id, br)
@@ -85,6 +205,19 @@ internal class DirectMeting(
     fun pic(source: String, picId: String, size: Int = 300): String {
         if (picId.isEmpty()) return ""
         return when (source) {
+            "joox" -> if (picId.startsWith("http", ignoreCase = true)) {
+                upgradeHttps(picId)
+            } else {
+                "https://image.joox.com/JOOXcover/0/$picId/$size"
+            }
+            "gd_netease" -> if (DIGITS_REGEX.matches(picId)) {
+                "https://p3.music.126.net/${neteaseEncryptId(picId)}/$picId.jpg?param=${size}y$size"
+            } else {
+                picGd("netease", picId, size)
+            }
+            "kuwo" -> picKuwo(picId)
+            "bilibili" -> picBilibili(picId)
+            "audius" -> picAudius(picId)
             "netease" -> "https://p3.music.126.net/${neteaseEncryptId(picId)}/$picId.jpg?param=${size}y$size"
             "tencent" -> "https://y.gtimg.cn/music/photo_new/T002R${size}x${size}M000$picId.jpg?max_age=2592000"
             "kugou" -> picKugou(picId)
@@ -93,9 +226,45 @@ internal class DirectMeting(
     }
 
     fun lyric(source: String, id: String): Pair<String, String>? = when (source) {
+        "joox" -> lyricGd("joox", id)
+        "gd_netease" -> lyricGd("netease", id)
+        "kuwo" -> lyricKuwo(id)
+        "bilibili", "audius" -> null
         "tencent" -> lyricTencent(id)
         "kugou" -> lyricKugou(id)
         else -> lyricNetease(id)
+    }
+
+    /** LRCLIB 开源同步歌词兜底（免鉴权、无风控），适用于 B 站/酷我/Audius 或主源无歌词的歌曲。 */
+    fun lyricLrclib(name: String, artist: String = ""): Pair<String, String>? {
+        val cleanName = cleanTitleForLyric(name)
+        if (cleanName.isEmpty()) return null
+        val queries = buildList {
+            val withArtist = "$cleanName ${artist.trim()}".trim()
+            if (withArtist.isNotEmpty()) add(withArtist)
+            if (artist.isNotBlank() && cleanName != withArtist) add(cleanName)
+        }
+        for (q in queries) {
+            val raw = runCatching {
+                get(
+                    source = "lrclib",
+                    url = "https://lrclib.net/api/search",
+                    params = mapOf("q" to q),
+                )
+            }.getOrNull() ?: continue
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: continue
+            var plainFallback = ""
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val synced = item.jsonStr("syncedLyrics").trim()
+                if (synced.isNotEmpty()) return synced to ""
+                if (plainFallback.isEmpty()) {
+                    plainFallback = item.jsonStr("plainLyrics").trim()
+                }
+            }
+            if (plainFallback.isNotEmpty()) return plainFallback to ""
+        }
+        return null
     }
 
     /** 网易云歌单原始结构，与 api.php?types=playlist 返回对齐。 */
@@ -119,9 +288,10 @@ internal class DirectMeting(
         page: Int,
         count: Int,
     ): Pair<List<CommentItem>, List<CommentItem>> = when (source) {
+        "gd_netease", "netease" -> commentsNetease(id, page, count)
         "tencent" -> commentsTencent(id, page, count)
         "kugou" -> commentsKugou(id, page, count)
-        else -> commentsNetease(id, page, count)
+        else -> emptyList<CommentItem>() to emptyList()
     }
 
     // ---------- 网易云 ----------
@@ -247,26 +417,35 @@ internal class DirectMeting(
     // ---------- QQ 音乐 (tencent) ----------
 
     private fun searchTencent(keyword: String, page: Int, count: Int, filterVip: Boolean): List<Song> {
-        val raw = get(
-            source = "tencent",
-            url = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp",
-            params = mapOf(
-                "format" to "json",
-                "p" to page.toString(),
-                "n" to count.toString(),
-                "w" to keyword,
-                "aggr" to "1",
-                "lossless" to "1",
-                "cr" to "1",
-                "new_json" to "1",
-            ),
-        )
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
-        val list = root.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list") ?: return emptyList()
+        val payload = JSONObject().put(
+            "req_1",
+            JSONObject()
+                .put("method", "DoSearchForQQMusicDesktop")
+                .put("module", "music.search.SearchCgiService")
+                .put(
+                    "param",
+                    JSONObject()
+                        .put("num_per_page", count)
+                        .put("page_num", page)
+                        .put("query", keyword)
+                        .put("search_type", 0),
+                ),
+        ).toString()
+        val raw = runCatching {
+            postRaw("tencent_musicu", "https://u.y.qq.com/cgi-bin/musicu.fcg", payload)
+        }.getOrDefault("")
+        val list = runCatching { JSONObject(raw) }.getOrNull()
+            ?.optJSONObject("req_1")
+            ?.optJSONObject("data")
+            ?.optJSONObject("body")
+            ?.optJSONObject("song")
+            ?.optJSONArray("list")
+        if (list == null || list.length() == 0) {
+            return searchTencentVkeysFallback(keyword, page, count, filterVip)
+        }
         val out = ArrayList<Song>(list.length())
         for (i in 0 until list.length()) {
-            val rawItem = list.optJSONObject(i) ?: continue
-            val item = rawItem.optJSONObject("musicData") ?: rawItem
+            val item = list.optJSONObject(i) ?: continue
             val pay = item.optJSONObject("pay")
             if (filterVip && pay != null) {
                 if (pay.optInt("pay_play", 0) == 1 || pay.optInt("payplay", 0) == 1) continue
@@ -275,7 +454,9 @@ internal class DirectMeting(
             if (mid.isEmpty()) continue
             val name = item.jsonStr("name").ifEmpty { item.jsonStr("songname") }
             val albumObj = item.optJSONObject("album")
-            val album = albumObj?.jsonStr("title")?.trim().orEmpty().ifEmpty { item.jsonStr("albumname") }
+            val album = albumObj?.jsonStr("name")?.trim().orEmpty()
+                .ifEmpty { albumObj?.jsonStr("title")?.trim().orEmpty() }
+                .ifEmpty { item.jsonStr("albumname") }
             val picId = albumObj?.jsonStr("mid").orEmpty().ifEmpty { item.jsonStr("albummid") }
             val artist = buildString {
                 val singers = item.optJSONArray("singer")
@@ -300,6 +481,43 @@ internal class DirectMeting(
                     picId = picId,
                     lyricId = mid,
                     pic = if (picId.isNotEmpty()) pic("tencent", picId) else "",
+                )
+            )
+        }
+        return out
+    }
+
+    /** QQ 官方 musicu.fcg 偶发 2001 频控时回退落月公共搜索接口，仍保持相同 VIP 过滤口径。 */
+    private fun searchTencentVkeysFallback(keyword: String, page: Int, count: Int, filterVip: Boolean): List<Song> {
+        val raw = runCatching {
+            get(
+                source = "audius",
+                url = "https://api.vkeys.cn/v2/music/tencent",
+                params = mapOf(
+                    "word" to keyword,
+                    "num" to count.toString(),
+                    "page" to page.toString(),
+                ),
+            )
+        }.getOrNull() ?: return emptyList()
+        val arr = runCatching { JSONObject(raw) }.getOrNull()?.optJSONArray("data") ?: return emptyList()
+        val out = ArrayList<Song>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (filterVip && item.jsonStr("pay") == "付费") continue
+            val mid = item.jsonStr("mid")
+            if (mid.isEmpty()) continue
+            out.add(
+                Song(
+                    id = mid,
+                    name = item.jsonStr("song"),
+                    artist = item.jsonStr("singer"),
+                    album = item.jsonStr("album"),
+                    source = "tencent",
+                    urlId = mid,
+                    picId = mid,
+                    lyricId = mid,
+                    pic = upgradeHttps(item.jsonStr("cover")),
                 )
             )
         }
@@ -521,58 +739,62 @@ internal class DirectMeting(
             )
             .toString()
 
-        val raw = postRaw("kugou", "http://media.store.kugou.com/v1/get_res_privilege", bodyJson)
+        val raw = runCatching {
+            postRaw("kugou", "http://media.store.kugou.com/v1/get_res_privilege", bodyJson)
+        }.getOrDefault("")
         val goods = runCatching { JSONObject(raw) }.getOrNull()
             ?.optJSONArray("data")?.optJSONObject(0)
-            ?.optJSONArray("relate_goods") ?: return ""
+            ?.optJSONArray("relate_goods")
 
         var maxBr = 0
         var bestUrl = ""
-        for (i in 0 until goods.length()) {
-            val vo = goods.optJSONObject(i) ?: continue
-            val bitrate = vo.optJSONObject("info")?.optInt("bitrate", 0) ?: 0
-            val hash = vo.jsonStr("hash")
-            if (hash.isEmpty() || bitrate > br || bitrate <= maxBr) continue
+        if (goods != null) {
+            for (i in 0 until goods.length()) {
+                val vo = goods.optJSONObject(i) ?: continue
+                val bitrate = vo.optJSONObject("info")?.optInt("bitrate", 0) ?: 0
+                val hash = vo.jsonStr("hash")
+                if (hash.isEmpty() || bitrate > br || bitrate <= maxBr) continue
 
-            val tRaw = runCatching {
-                get(
-                    source = "kugou",
-                    url = "http://trackercdn.kugou.com/i/v2/",
-                    params = mapOf(
-                        "hash" to hash,
-                        "key" to md5Hex(hash + "kgcloudv2"),
-                        "pid" to "3",
-                        "behavior" to "play",
-                        "cmd" to "25",
-                        "version" to "8990",
-                    ),
-                )
-            }.getOrNull() ?: continue
+                val tRaw = runCatching {
+                    get(
+                        source = "kugou",
+                        url = "http://trackercdn.kugou.com/i/v2/",
+                        params = mapOf(
+                            "hash" to hash,
+                            "key" to md5Hex(hash + "kgcloudv2"),
+                            "pid" to "3",
+                            "behavior" to "play",
+                            "cmd" to "25",
+                            "version" to "8990",
+                        ),
+                    )
+                }.getOrNull() ?: continue
 
-            val t = runCatching { JSONObject(tRaw) }.getOrNull() ?: continue
-            val urlField = t.opt("url") ?: continue
-            val candidates = ArrayList<String>()
-            when (urlField) {
-                is JSONArray -> {
-                    for (j in 0 until urlField.length()) {
-                        urlField.optString(j).takeIf { it.isNotEmpty() }?.let(candidates::add)
+                val t = runCatching { JSONObject(tRaw) }.getOrNull() ?: continue
+                val urlField = t.opt("url") ?: continue
+                val candidates = ArrayList<String>()
+                when (urlField) {
+                    is JSONArray -> {
+                        for (j in 0 until urlField.length()) {
+                            urlField.optString(j).takeIf { it.isNotEmpty() }?.let(candidates::add)
+                        }
                     }
+                    is String -> if (urlField.isNotEmpty()) candidates.add(urlField)
                 }
-                is String -> if (urlField.isNotEmpty()) candidates.add(urlField)
-            }
-            if (candidates.isEmpty()) continue
+                if (candidates.isEmpty()) continue
 
-            // 对齐 Meting.php:1352-1374 — 优先选证书有效的 *.kugou.com（避开 *.tx.kugou.com）
-            var selected = candidates.firstOrNull { isPreferredKugouHost(it) } ?: candidates.first()
-            if (isPreferredKugouHost(selected)) {
-                selected = upgradeHttps(selected)
+                // 对齐 Meting.php:1352-1374 — 优先选证书有效的 *.kugou.com（避开 *.tx.kugou.com）
+                var selected = candidates.firstOrNull { isPreferredKugouHost(it) } ?: candidates.first()
+                if (isPreferredKugouHost(selected)) {
+                    selected = upgradeHttps(selected)
+                }
+                maxBr = t.optInt("bitRate", bitrate * 1000) / 1000
+                bestUrl = selected
             }
-            maxBr = t.optInt("bitRate", bitrate * 1000) / 1000
-            bestUrl = selected
         }
         if (bestUrl.isNotEmpty()) return bestUrl
 
-        // trackercdn 失效（如 errcode=20028）时回退 m.kugou.com playInfo 接口
+        // get_res_privilege / trackercdn 失效时回退 m.kugou.com playInfo 接口
         return urlKugouFallback(id)
     }
 
@@ -689,6 +911,405 @@ internal class DirectMeting(
         return emptyList<CommentItem>() to out
     }
 
+    // ---------- GD 音乐台兼容源（joox / gd_netease） ----------
+
+    private fun gdEndpoint(): String =
+        sanitizeGdApiUrl(gdApiUrl()).ifEmpty { DEFAULT_GD_API_URL }
+
+    private fun searchGd(
+        gdSource: String,
+        outputSource: String,
+        keyword: String,
+        page: Int,
+        count: Int,
+    ): List<Song> {
+        val raw = get(
+            source = "gdstudio",
+            url = gdEndpoint(),
+            params = mapOf(
+                "types" to "search",
+                "source" to gdSource,
+                "name" to keyword,
+                "count" to count.toString(),
+                "pages" to page.toString(),
+            ),
+        )
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<Song>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val sid = item.jsonStr("id")
+            if (sid.isEmpty()) continue
+            val picId = item.jsonStr("pic_id")
+            val urlId = item.jsonStr("url_id").ifEmpty { sid }
+            val lyricId = item.jsonStr("lyric_id").ifEmpty { sid }
+            val artist = item.optJSONArray("artist")?.let { a ->
+                buildString {
+                    for (j in 0 until a.length()) {
+                        val n = a.optString(j).trim()
+                        if (n.isNotEmpty()) {
+                            if (isNotEmpty()) append("/")
+                            append(n)
+                        }
+                    }
+                }
+            } ?: item.jsonStr("artist")
+            val directPic = when {
+                gdSource == "joox" && picId.isNotEmpty() ->
+                    if (picId.startsWith("http", ignoreCase = true)) upgradeHttps(picId)
+                    else "https://image.joox.com/JOOXcover/0/$picId/300"
+                gdSource == "netease" && DIGITS_REGEX.matches(picId) ->
+                    "https://p3.music.126.net/${neteaseEncryptId(picId)}/$picId.jpg?param=300y300"
+                else -> ""
+            }
+            out.add(
+                Song(
+                    id = sid,
+                    name = item.jsonStr("name"),
+                    artist = artist,
+                    album = item.jsonStr("album"),
+                    source = outputSource,
+                    urlId = urlId,
+                    picId = picId,
+                    lyricId = lyricId,
+                    pic = directPic,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun urlGd(gdSource: String, id: String, br: Int): String {
+        val raw = get(
+            source = "gdstudio",
+            url = gdEndpoint(),
+            params = mapOf(
+                "types" to "url",
+                "source" to gdSource,
+                "id" to id,
+                "br" to br.toString(),
+            ),
+        )
+        val url = runCatching { JSONObject(raw) }.getOrNull()?.jsonStr("url").orEmpty()
+        return upgradeHttps(url)
+    }
+
+    private fun picGd(gdSource: String, picId: String, size: Int): String {
+        val raw = runCatching {
+            get(
+                source = "gdstudio",
+                url = gdEndpoint(),
+                params = mapOf(
+                    "types" to "pic",
+                    "source" to gdSource,
+                    "id" to picId,
+                    "size" to size.toString(),
+                ),
+            )
+        }.getOrNull() ?: return ""
+        return upgradeHttps(runCatching { JSONObject(raw) }.getOrNull()?.jsonStr("url").orEmpty())
+    }
+
+    private fun lyricGd(gdSource: String, id: String): Pair<String, String>? {
+        val raw = runCatching {
+            get(
+                source = "gdstudio",
+                url = gdEndpoint(),
+                params = mapOf(
+                    "types" to "lyric",
+                    "source" to gdSource,
+                    "id" to id,
+                ),
+            )
+        }.getOrNull() ?: return null
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val lrc = root.jsonStr("lyric")
+        val tlyric = root.jsonStr("tlyric")
+        return if (lrc.isBlank() && tlyric.isBlank()) null else lrc to tlyric
+    }
+
+    // ---------- 酷我音乐 (kuwo) ----------
+
+    private fun searchKuwo(keyword: String, page: Int, count: Int): List<Song> {
+        val raw = get(
+            source = "kuwo",
+            url = "http://search.kuwo.cn/r.s",
+            params = mapOf(
+                "all" to keyword,
+                "ft" to "music",
+                "itemset" to "web_2013",
+                "client" to "kt",
+                "pn" to (page - 1).coerceAtLeast(0).toString(),
+                "rn" to count.toString(),
+                "rformat" to "json",
+                "encoding" to "utf8",
+            ),
+        )
+        val root = runCatching { JSONObject(kuwoSingleQuotedToJson(raw)) }.getOrNull() ?: return emptyList()
+        val list = root.optJSONArray("abslist") ?: return emptyList()
+        val out = ArrayList<Song>(list.length())
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            val rid = item.jsonStr("MUSICRID").removePrefix("MUSIC_").removePrefix("music_")
+            if (rid.isEmpty()) continue
+            val name = decodeHtmlEntities(item.jsonStr("SONGNAME"))
+            val artist = decodeHtmlEntities(item.jsonStr("ARTIST"))
+                .split("&").map { it.trim() }.filter { it.isNotEmpty() }.joinToString("/")
+            val album = decodeHtmlEntities(item.jsonStr("ALBUM"))
+            val picShort = item.jsonStr("web_albumpic_short").trim()
+            val pic = when {
+                picShort.isEmpty() -> ""
+                picShort.startsWith("http", ignoreCase = true) -> upgradeHttps(picShort)
+                else -> "https://img1.kuwo.cn/star/albumcover/${picShort.trimStart('/')}"
+            }
+            out.add(
+                Song(
+                    id = rid,
+                    name = name,
+                    artist = artist,
+                    album = album,
+                    source = "kuwo",
+                    urlId = rid,
+                    picId = rid,
+                    lyricId = rid,
+                    pic = pic,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun urlKuwo(id: String): String {
+        val rid = id.trim().removePrefix("MUSIC_").removePrefix("music_")
+        if (!DIGITS_REGEX.matches(rid)) return ""
+        val raw = get(
+            source = "kuwo",
+            url = "http://antiserver.kuwo.cn/anti.s",
+            params = mapOf(
+                "type" to "convert_url",
+                "rid" to "MUSIC_$rid",
+                "format" to "mp3",
+                "response" to "url",
+            ),
+        ).trim()
+        return if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            raw
+        } else {
+            ""
+        }
+    }
+
+    private fun kuwoInfoAndLrc(id: String): JSONObject? {
+        val rid = id.trim().removePrefix("MUSIC_").removePrefix("music_")
+        if (!DIGITS_REGEX.matches(rid)) return null
+        val raw = runCatching {
+            get(
+                source = "kuwo",
+                url = "http://m.kuwo.cn/newh5/singles/songinfoandlrc",
+                params = mapOf("musicId" to rid),
+            )
+        }.getOrNull() ?: return null
+        return runCatching { JSONObject(raw) }.getOrNull()?.optJSONObject("data")
+    }
+
+    private fun picKuwo(id: String): String {
+        val pic = kuwoInfoAndLrc(id)?.optJSONObject("songinfo")?.jsonStr("pic").orEmpty()
+        return upgradeHttps(pic)
+    }
+
+    private fun lyricKuwo(id: String): Pair<String, String>? {
+        val arr = kuwoInfoAndLrc(id)?.optJSONArray("lrclist") ?: return null
+        if (arr.length() == 0) return null
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val row = arr.optJSONObject(i) ?: continue
+            val sec = row.jsonStr("time").toDoubleOrNull() ?: continue
+            val line = row.jsonStr("lineLyric").trim()
+            val min = (sec / 60.0).toInt()
+            val rem = sec - min * 60.0
+            sb.append("[%02d:%05.2f]%s\n".format(Locale.US, min, rem, line))
+        }
+        val lrc = sb.toString().trim()
+        return if (lrc.isEmpty()) null else lrc to ""
+    }
+
+    // ---------- B 站音频 (bilibili) ----------
+
+    private fun searchBilibili(keyword: String, page: Int, count: Int): List<Song> {
+        val raw = get(
+            source = "bilibili",
+            url = "https://api.bilibili.com/x/web-interface/search/type",
+            params = mapOf(
+                "search_type" to "video",
+                "keyword" to keyword,
+                "page" to page.toString(),
+                "page_size" to count.toString(),
+            ),
+        )
+        val arr = runCatching { JSONObject(raw) }.getOrNull()
+            ?.optJSONObject("data")?.optJSONArray("result") ?: return emptyList()
+        val out = ArrayList<Song>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val bvid = item.jsonStr("bvid").trim()
+            if (!BVID_REGEX.matches(bvid)) continue
+            val title = decodeHtmlEntities(item.jsonStr("title"))
+            val author = decodeHtmlEntities(item.jsonStr("author")).ifEmpty { "Bilibili" }
+            val duration = item.jsonStr("duration").trim()
+            val rawPic = item.jsonStr("pic").trim()
+            val pic = when {
+                rawPic.startsWith("//") -> "https:$rawPic"
+                else -> upgradeHttps(rawPic)
+            }
+            out.add(
+                Song(
+                    id = bvid,
+                    name = title,
+                    artist = author,
+                    album = if (duration.isNotEmpty()) "B站 · $duration" else "B站音频",
+                    source = "bilibili",
+                    urlId = bvid,
+                    picId = bvid,
+                    lyricId = bvid,
+                    pic = pic,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun urlBilibili(bvid: String): String {
+        val clean = bvid.trim()
+        if (!BVID_REGEX.matches(clean)) return ""
+        val plRaw = get(
+            source = "bilibili_api",
+            url = "https://api.bilibili.com/x/player/pagelist",
+            params = mapOf("bvid" to clean),
+        )
+        val cid = runCatching { JSONObject(plRaw) }.getOrNull()
+            ?.optJSONArray("data")?.optJSONObject(0)?.jsonStr("cid").orEmpty()
+        if (cid.isEmpty()) return ""
+
+        val puRaw = get(
+            source = "bilibili_api",
+            url = "https://api.bilibili.com/x/player/playurl",
+            params = mapOf(
+                "bvid" to clean,
+                "cid" to cid,
+                "fnval" to "16",
+            ),
+        )
+        val data = runCatching { JSONObject(puRaw) }.getOrNull()?.optJSONObject("data") ?: return ""
+        val audios = data.optJSONObject("dash")?.optJSONArray("audio")
+        var bestAudio: JSONObject? = null
+        var bestBw = -1L
+        if (audios != null) {
+            for (i in 0 until audios.length()) {
+                val a = audios.optJSONObject(i) ?: continue
+                val bw = a.optLong("bandwidth", 0L)
+                if (bw > bestBw) {
+                    bestBw = bw
+                    bestAudio = a
+                }
+            }
+        }
+        if (bestAudio != null) {
+            val candidates = ArrayList<String>()
+            bestAudio.jsonStr("baseUrl").ifEmpty { bestAudio.jsonStr("base_url") }
+                .takeIf { it.isNotEmpty() }?.let(candidates::add)
+            val backups = bestAudio.optJSONArray("backupUrl") ?: bestAudio.optJSONArray("backup_url")
+            if (backups != null) {
+                for (i in 0 until backups.length()) {
+                    backups.optString(i).takeIf { it.isNotEmpty() }?.let(candidates::add)
+                }
+            }
+            val valid = candidates.filter { isBilibiliCdnUrl(it) }
+            if (valid.isNotEmpty()) {
+                // 优先选择官方 upos 镜像节点，避开跨网易超时的地域 PCDN/mcdn 节点
+                val preferred = valid.firstOrNull { u ->
+                    val h = u.toHttpUrlOrNull()?.host?.lowercase(Locale.US).orEmpty()
+                    h.startsWith("upos-") && !h.contains("mcdn")
+                } ?: valid.firstOrNull { u ->
+                    val h = u.toHttpUrlOrNull()?.host?.lowercase(Locale.US).orEmpty()
+                    !h.contains("mcdn")
+                } ?: valid.first()
+                return preferred
+            }
+        }
+        val durl = data.optJSONArray("durl")?.optJSONObject(0)?.jsonStr("url").orEmpty()
+        return if (durl.isNotEmpty() && isBilibiliCdnUrl(durl)) durl else ""
+    }
+
+    private fun picBilibili(bvid: String): String {
+        val clean = bvid.trim()
+        if (!BVID_REGEX.matches(clean)) return ""
+        val raw = runCatching {
+            get(
+                source = "bilibili",
+                url = "https://api.bilibili.com/x/web-interface/view",
+                params = mapOf("bvid" to clean),
+            )
+        }.getOrNull() ?: return ""
+        val pic = runCatching { JSONObject(raw) }.getOrNull()
+            ?.optJSONObject("data")?.jsonStr("pic").orEmpty()
+        return if (pic.startsWith("//")) "https:$pic" else upgradeHttps(pic)
+    }
+
+    // ---------- Audius 开放曲库 (audius) ----------
+
+    private fun searchAudius(keyword: String, page: Int, count: Int): List<Song> {
+        if (page > 1) return emptyList()
+        val raw = get(
+            source = "audius",
+            url = "https://discoveryprovider.audius.co/v1/tracks/search",
+            params = mapOf(
+                "query" to keyword,
+                "limit" to count.toString(),
+            ),
+        )
+        val arr = runCatching { JSONObject(raw) }.getOrNull()?.optJSONArray("data") ?: return emptyList()
+        val out = ArrayList<Song>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val sid = item.jsonStr("id").trim()
+            if (!AUDIUS_ID_REGEX.matches(sid)) continue
+            val art = item.optJSONObject("artwork")
+            val pic = upgradeHttps(
+                art?.jsonStr("480x480").orEmpty().ifEmpty { art?.jsonStr("150x150").orEmpty() }
+            )
+            out.add(
+                Song(
+                    id = sid,
+                    name = item.jsonStr("title"),
+                    artist = item.optJSONObject("user")?.jsonStr("name").orEmpty().ifEmpty { "Audius" },
+                    album = item.jsonStr("genre").ifEmpty { "Audius" },
+                    source = "audius",
+                    urlId = sid,
+                    picId = sid,
+                    lyricId = sid,
+                    pic = pic,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun urlAudius(id: String): String {
+        val clean = id.trim()
+        if (!AUDIUS_ID_REGEX.matches(clean)) return ""
+        return "https://discoveryprovider.audius.co/v1/tracks/$clean/stream"
+    }
+
+    private fun picAudius(id: String): String {
+        val clean = id.trim()
+        if (!AUDIUS_ID_REGEX.matches(clean)) return ""
+        val raw = runCatching {
+            get("audius", "https://discoveryprovider.audius.co/v1/tracks/$clean")
+        }.getOrNull() ?: return ""
+        val art = runCatching { JSONObject(raw) }.getOrNull()?.optJSONObject("data")?.optJSONObject("artwork")
+        return upgradeHttps(art?.jsonStr("480x480").orEmpty().ifEmpty { art?.jsonStr("150x150").orEmpty() })
+    }
+
     // ---------- 底层 HTTP & 加解密 ----------
 
     private fun headersFor(source: String): Map<String, String> = when (source) {
@@ -700,16 +1321,44 @@ internal class DirectMeting(
             "Accept" to "*/*",
             "Accept-Language" to "zh-CN,zh;q=0.8,gl;q=0.6,zh-TW;q=0.4",
         )
+        "tencent_musicu" -> mapOf(
+            "Referer" to "https://y.qq.com/",
+            "User-Agent" to DESKTOP_UA,
+            "Accept" to "application/json",
+        )
         "tencent" -> mapOf(
-            "Referer" to "http://y.qq.com",
+            "Referer" to "https://y.qq.com/",
             "Cookie" to DEFAULT_TENCENT_COOKIE,
-            "User-Agent" to "QQ%E9%9F%B3%E4%B9%90/54409 CFNetwork/901.1 Darwin/17.6.0 (x86_64)",
+            "User-Agent" to DESKTOP_UA,
             "Accept" to "*/*",
             "Accept-Language" to "zh-CN,zh;q=0.8,gl;q=0.6,zh-TW;q=0.4",
         )
         "kugou" -> mapOf(
             "User-Agent" to "IPhone-8990-searchSong",
             "UNI-UserAgent" to "iOS11.4-Phone8990-1009-0-WiFi",
+        )
+        "gdstudio" -> mapOf(
+            "Referer" to "https://music.gdstudio.xyz/",
+            "User-Agent" to DESKTOP_UA,
+            "Accept" to "application/json, text/plain, */*",
+        )
+        "kuwo" -> mapOf(
+            "Referer" to "http://www.kuwo.cn/",
+            "User-Agent" to DESKTOP_UA,
+        )
+        "bilibili" -> mapOf(
+            "Referer" to "https://www.bilibili.com/",
+            "Origin" to "https://www.bilibili.com",
+            "Cookie" to "buvid3=infoc;",
+            "User-Agent" to DESKTOP_UA,
+        )
+        "bilibili_api" -> mapOf(
+            "Referer" to "https://www.bilibili.com/",
+            "User-Agent" to DESKTOP_UA,
+        )
+        "audius", "lrclib" -> mapOf(
+            "User-Agent" to DESKTOP_UA,
+            "Accept" to "application/json",
         )
         else -> emptyMap()
     }
@@ -744,6 +1393,7 @@ internal class DirectMeting(
     private fun execute(req: Request): String {
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
+            if (resp.code == 429) throw ApiException("音源请求过于频繁(429)，请稍后再试")
             if (!resp.isSuccessful) throw ApiException("音源请求失败: HTTP ${resp.code}")
             return body
         }
@@ -826,8 +1476,12 @@ internal class DirectMeting(
         }.getOrDefault("")
     }
 
-    private fun upgradeHttps(url: String): String =
-        if (url.startsWith("http://", ignoreCase = true)) "https://" + url.substring(7) else url
+    private fun upgradeHttps(url: String): String {
+        if (!url.startsWith("http://", ignoreCase = true)) return url
+        val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.US).orEmpty()
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1") return url
+        return "https://" + url.substring(7)
+    }
 
     private fun formatEpoch(ts: Long): String {
         if (ts <= 0L) return ""

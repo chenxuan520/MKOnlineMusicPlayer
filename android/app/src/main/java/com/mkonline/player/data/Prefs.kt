@@ -34,6 +34,8 @@ data class Settings(
     val serverUrl: String = "",
     val authenticated: Boolean = false,
     val neteaseCookie: String = "",
+    val gdApiUrl: String = "",
+    val autoFallbackSource: Boolean = true,
     val filterVip: Boolean = true,
     val hotCommentsOnly: Boolean = false,
     val recommendDomain: String = "",
@@ -60,6 +62,8 @@ class Prefs(context: Context) {
         serverUrl = sp.getString("serverUrl", "") ?: "",
         authenticated = sp.getBoolean("authenticated", false),
         neteaseCookie = sp.getString("neteaseCookie", "") ?: "",
+        gdApiUrl = sp.getString("gdApiUrl", "") ?: "",
+        autoFallbackSource = sp.getBoolean("autoFallbackSource", true),
         filterVip = sp.getBoolean("filterVip", true),
         hotCommentsOnly = sp.getBoolean("hotCommentsOnly", false),
         recommendDomain = sp.getString("recommendDomain", "") ?: "",
@@ -76,6 +80,8 @@ class Prefs(context: Context) {
             .putString("serverUrl", s.serverUrl)
             .putBoolean("authenticated", s.authenticated)
             .putString("neteaseCookie", s.neteaseCookie)
+            .putString("gdApiUrl", s.gdApiUrl)
+            .putBoolean("autoFallbackSource", s.autoFallbackSource)
             .putBoolean("filterVip", s.filterVip)
             .putBoolean("hotCommentsOnly", s.hotCommentsOnly)
             .putString("recommendDomain", s.recommendDomain)

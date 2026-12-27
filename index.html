@@ -158,10 +158,10 @@
 <script src="plugns/layui/layui.js"></script>
 
 <!-- 播放器主体功能模块 -->
-<script src="js/player.js"></script>
+<script src="js/player.js?v=20261227"></script>
 
 <!-- 播放器数据加载模块 -->
-<script src="js/ajax.js"></script>
+<script src="js/ajax.js?v=20261227"></script>
 
 <!-- 播放器歌词解析模块 -->
 <script src="js/lyric.js"></script>
@@ -170,7 +170,7 @@
 <script src="js/musicList.js"></script>
 
 <!-- 封装函数及ui交互模块 -->
-<script src="js/functions.js"></script>
+<script src="js/functions.js?v=20261227"></script>
 
 <!-- 滚动条美化插件 -->
 <script src="js/jquery.mCustomScrollbar.concat.min.js"></script>
@@ -201,10 +201,15 @@
                 <input type="text" name="wd" id="search-wd" required  lay-verify="required" placeholder="搜索歌手、歌名、专辑" autocomplete="on" class="layui-input">
                 <button class="layui-btn" lay-submit type="submit">搜 索</button>
             </div>
-            <div class="source-radio" id="music-source">
+            <div class="source-radio" id="music-source" style="display:flex;flex-wrap:wrap;gap:4px 8px;">
                 <label><input type="radio" name="source" value="netease" checked title="网易云"></label>
+                <label><input type="radio" name="source" value="joox" title="JOOX"></label>
+                <label><input type="radio" name="source" value="gd_netease" title="网易云·GD"></label>
+                <label><input type="radio" name="source" value="kuwo" title="酷我"></label>
+                <label><input type="radio" name="source" value="bilibili" title="B站"></label>
                 <label><input type="radio" name="source" value="kugou" title="酷狗"></label>
                 <label><input type="radio" name="source" value="tencent" title="QQ"></label>
+                <label><input type="radio" name="source" value="audius" title="Audius"></label>
                 <!--div hidden>致敬永远存在的虾米音乐 start</div>
                 <label><input type="radio" name="source" value="xiami" title="虾米" disabled></label>
                 <div hidden>end</div-->

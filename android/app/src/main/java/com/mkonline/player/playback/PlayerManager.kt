@@ -140,10 +140,19 @@ class PlayerManager(
 
     // ---------- 播放操作 ----------
 
-    private fun toMediaItem(song: Song): MediaItem =
-        MediaItem.Builder()
+    private fun toMediaItem(song: Song): MediaItem {
+        val uri = Uri.Builder()
+            .scheme("mk")
+            .authority(song.source)
+            .appendPath(song.id.ifEmpty { song.urlId })
+            .apply {
+                if (song.name.isNotEmpty()) appendQueryParameter("name", song.name)
+                if (song.artist.isNotEmpty()) appendQueryParameter("artist", song.artist)
+            }
+            .build()
+        return MediaItem.Builder()
             .setMediaId(song.key)
-            .setUri("mk://${song.source}/${Uri.encode(song.id.ifEmpty { song.urlId })}")
+            .setUri(uri)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(song.name)
@@ -153,6 +162,7 @@ class PlayerManager(
                     .build()
             )
             .build()
+    }
 
     /** 用整份列表替换队列并从 startIndex 播放。 */
     fun playAll(songs: List<Song>, startIndex: Int = 0) {

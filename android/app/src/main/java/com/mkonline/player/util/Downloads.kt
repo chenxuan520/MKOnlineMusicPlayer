@@ -15,24 +15,32 @@ object Downloads {
 
     /** @return 用于 Toast 的提示文案。 */
     suspend fun start(context: Context, api: Api, song: Song): String {
-        val playUrl = api.songUrl(song)
-        if (playUrl.isEmpty()) return "无法获取播放地址，下载失败"
+        val stream = api.resolvePlayableStream(song)
+            ?: return "无法获取播放地址，下载失败"
         val remote = try {
-            api.download(song, playUrl)
+            api.download(song, stream.url, stream.resolvedSource)
         } catch (e: Exception) {
             return e.message ?: "下载失败"
         }
         val dm = context.getSystemService(DownloadManager::class.java)
             ?: return "系统下载服务不可用"
-        val fileName = "${sanitize(song.name)} - ${sanitize(song.artist)}.mp3"
+        val isM4a = stream.resolvedSource == "bilibili" || remote.contains(".m4a", ignoreCase = true)
+        val ext = if (isM4a) "m4a" else "mp3"
+        val mime = if (isM4a) "audio/mp4" else "audio/mpeg"
+        val fileName = "${sanitize(song.name)} - ${sanitize(song.artist)}.$ext"
         val req = DownloadManager.Request(Uri.parse(remote))
-            .addRequestHeader(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36",
-            )
+            .apply {
+                if (!stream.headers.containsKey("User-Agent")) {
+                    addRequestHeader(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36",
+                    )
+                }
+                stream.headers.forEach { (k, v) -> addRequestHeader(k, v) }
+            }
             .setTitle("${song.name} - ${song.artist}")
             .setDescription(remote)
-            .setMimeType("audio/mpeg")
+            .setMimeType(mime)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalPublicDir(Environment.DIRECTORY_MUSIC, fileName)
         dm.enqueue(req)

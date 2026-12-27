@@ -368,4 +368,121 @@ class ApiDualModeAndSyncTest {
             assertEquals("收藏目录不可写", e.message)
         }
     }
+
+    @Test
+    fun extraSourcesHelpersParsingAndUriRoundTrip() {
+        // 酷我单引号伪 JSON（含英文撇号和双引号）
+        val kuwoRaw = "{'abslist':[{'MUSICRID':'MUSIC_12345','SONGNAME':'Don't Stop \"Now\"&nbsp;Live','ARTIST':'A\\u0026B','ALBUM':'Test'}]}"
+        val parsed = JSONObject(DirectMeting.kuwoSingleQuotedToJson(kuwoRaw))
+        val first = parsed.getJSONArray("abslist").getJSONObject(0)
+        assertEquals("MUSIC_12345", first.getString("MUSICRID"))
+        assertEquals("Don't Stop \"Now\" Live", DirectMeting.decodeHtmlEntities(first.getString("SONGNAME")))
+        assertEquals("A&B", DirectMeting.decodeHtmlEntities(first.getString("ARTIST")))
+
+        // B 站标题清洗（提取书名号 / 去除方括号噪音）
+        assertEquals("晴天", DirectMeting.cleanTitleForLyric("【Hi-Res无损音质】《晴天》- 周杰伦"))
+        assertEquals("海阔天空", DirectMeting.cleanTitleForLyric("[4K修复] 海阔天空 (Live)"))
+
+        // B 站 CDN 判定与 GD API 地址规范化
+        assertTrue(DirectMeting.isBilibiliCdnUrl("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/abc.m4s"))
+        assertFalse(DirectMeting.isBilibiliCdnUrl("https://evil.example.com/bilivideo.com/a.mp3"))
+        assertEquals("https://music-api.gdstudio.xyz/api.php", DirectMeting.sanitizeGdApiUrl("music-api.gdstudio.xyz/api.php/"))
+        assertEquals("", DirectMeting.sanitizeGdApiUrl(""))
+
+        // 含 + / = 的 JOOX Base64 ID 在 mk:// URI 中无损往返
+        val jooxId = "bLnv0PqDX/qAl+Iqapc=="
+        val built = android.net.Uri.Builder()
+            .scheme("mk")
+            .authority("joox")
+            .appendPath(jooxId)
+            .appendQueryParameter("name", "晴天")
+            .appendQueryParameter("artist", "周杰伦")
+            .build()
+        assertEquals("joox", built.host)
+        assertEquals(jooxId, built.pathSegments.firstOrNull())
+        assertEquals("晴天", built.getQueryParameter("name"))
+    }
+
+    @Test
+    fun directModeGdSourcesAndServerAutoFallbackWork() = runBlocking {
+        // 用本地 MockWebServer 同时模拟 GD 音乐台接口、音频 CDN 与 api.php
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when {
+                    path == "/audio.mp3" -> MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Type", "audio/mpeg")
+                        .setBody("FAKE_MP3_BYTES")
+                    path == "/gd.php" -> {
+                        val types = request.requestUrl?.queryParameter("types")
+                        val src = request.requestUrl?.queryParameter("source")
+                        when (types) {
+                            "search" -> MockResponse().setResponseCode(200).setBody(
+                                """[{"id":"bLnv0PqDX+Okw==","name":"晴天","artist":["周杰伦"],"album":"叶惠美","pic_id":"aaf707b7fa2e2c8c","url_id":"bLnv0PqDX+Okw==","lyric_id":"bLnv0PqDX+Okw==","source":"$src"}]"""
+                            )
+                            "url" -> MockResponse().setResponseCode(200).setBody(
+                                """{"url":"$baseUrl/audio.mp3","br":320,"size":1024}"""
+                            )
+                            "lyric" -> MockResponse().setResponseCode(200).setBody(
+                                """{"lyric":"[00:01.00]故事的小黄花","tlyric":""}"""
+                            )
+                            else -> MockResponse().setResponseCode(400)
+                        }
+                    }
+                    else -> {
+                        val p = parseForm(request.body.readUtf8())
+                        when (p["types"]) {
+                            "url" -> when (p["source"]) {
+                                "tencent" -> MockResponse().setResponseCode(200).setBody("""{"url":""}""")
+                                "bilibili" -> MockResponse().setResponseCode(200).setBody("""{"url":"api.php?types=bili_stream&id=BV1BZbSzZEGT"}""")
+                                "joox" -> MockResponse().setResponseCode(200).setBody("""{"url":"$baseUrl/audio.mp3"}""")
+                                else -> MockResponse().setResponseCode(200).setBody("""{"url":""}""")
+                            }
+                            "search" -> MockResponse().setResponseCode(200).setBody(
+                                """[{"id":"j1","name":"晴天","artist":["周杰伦"],"album":"叶惠美","source":"${p["source"]}","url_id":"j1","pic_id":"p1","lyric_id":"j1"}]"""
+                            )
+                            else -> MockResponse().setResponseCode(200).setBody("{}")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1) 直连模式测试 JOOX 搜索/封面/直链/歌词
+        prefs.update {
+            it.copy(
+                appMode = AppMode.DIRECT,
+                gdApiUrl = "$baseUrl/gd.php",
+                autoFallbackSource = true,
+            )
+        }
+        val jooxSongs = api.search("晴天", source = "joox")
+        assertEquals(1, jooxSongs.size)
+        assertEquals("joox", jooxSongs[0].source)
+        assertEquals("https://image.joox.com/JOOXcover/0/aaf707b7fa2e2c8c/300", jooxSongs[0].pic)
+        assertEquals("$baseUrl/audio.mp3", api.songUrl(jooxSongs[0]))
+        val lrc = api.lyric(jooxSongs[0])
+        assertTrue(lrc != null && lrc.first.contains("故事的小黄花"))
+
+        // 2) 服务端模式：相对路径 bili_stream 解析为绝对地址 + tencent 空链自动换源到 joox
+        prefs.update {
+            it.copy(
+                appMode = AppMode.SERVER,
+                serverUrl = baseUrl,
+                authenticated = true,
+                autoFallbackSource = true,
+            )
+        }
+        assertEquals("$baseUrl/api.php?types=bili_stream&id=BV1BZbSzZEGT", api.songUrlBlocking("bilibili", "BV1BZbSzZEGT"))
+
+        val fallback = api.resolvePlayableStreamBlocking("tencent", "missingMid", "晴天", "周杰伦")
+        assertTrue(fallback != null)
+        assertEquals("joox", fallback!!.resolvedSource)
+        assertEquals("$baseUrl/audio.mp3", fallback.url)
+
+        // 关闭自动换源时，tencent 空链应直接返回 null
+        prefs.update { it.copy(autoFallbackSource = false) }
+        assertEquals(null, api.resolvePlayableStreamBlocking("tencent", "missingMid", "晴天", "周杰伦"))
+    }
 }

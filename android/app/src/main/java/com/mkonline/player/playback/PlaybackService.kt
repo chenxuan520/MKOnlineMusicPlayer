@@ -37,7 +37,7 @@ class PlaybackService : MediaSessionService() {
         val api = (application as MkApp).container.api
 
         val http = DefaultHttpDataSource.Factory()
-            .setUserAgent("MKOnlinePlayer-Android/1.0")
+            .setUserAgent(com.mkonline.player.data.DirectMeting.DESKTOP_UA)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(15_000)
@@ -48,10 +48,15 @@ class PlaybackService : MediaSessionService() {
                 dataSpec
             } else {
                 val source = uri.host ?: "netease"
-                val id = uri.path.orEmpty().removePrefix("/")
-                val real = api.songUrlBlocking(source, id)
-                if (real.isEmpty()) throw IOException("无法获取播放地址: $source/$id")
-                dataSpec.withUri(Uri.parse(real))
+                val id = uri.pathSegments.firstOrNull() ?: uri.path.orEmpty().removePrefix("/")
+                val name = uri.getQueryParameter("name").orEmpty()
+                val artist = uri.getQueryParameter("artist").orEmpty()
+                val stream = api.resolvePlayableStreamBlocking(source, id, name, artist)
+                    ?: throw IOException("无法获取播放地址: $source/$id")
+                dataSpec.buildUpon()
+                    .setUri(Uri.parse(stream.url))
+                    .setHttpRequestHeaders(stream.headers)
+                    .build()
             }
         }
 
