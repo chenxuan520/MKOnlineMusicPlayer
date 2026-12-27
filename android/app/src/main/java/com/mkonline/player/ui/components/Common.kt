@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.mkonline.player.data.CoverCache
 import com.mkonline.player.data.Song
+import com.mkonline.player.data.SongMatcher
 
 @Composable
 fun CoverImage(url: String, size: Int, modifier: Modifier = Modifier) {
@@ -103,8 +104,17 @@ fun SongRow(
                 else MaterialTheme.colorScheme.onSurface,
                 style = MaterialTheme.typography.bodyLarge,
             )
+            val subText = buildString {
+                val srcLabel = SongMatcher.sourceDisplayName(song.source)
+                if (srcLabel.isNotEmpty()) append("[$srcLabel] ")
+                append(song.artist)
+                if (song.album.isNotBlank()) {
+                    if (song.artist.isNotBlank()) append(" · ")
+                    append(song.album)
+                }
+            }
             Text(
-                "${song.artist} · ${song.album}",
+                subText,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -123,6 +133,7 @@ fun SongActionDialog(
     onPlayNext: (Song) -> Unit,
     onComments: (Song) -> Unit,
     onDownload: (Song) -> Unit,
+    onFindReplacement: ((Song) -> Unit)? = null,
 ) {
     if (song == null) return
     AlertDialog(
@@ -131,6 +142,9 @@ fun SongActionDialog(
         text = {
             Column {
                 TextButton(onClick = { onPlayNext(song); onDismiss() }) { Text("下一首播放") }
+                if (onFindReplacement != null) {
+                    TextButton(onClick = { onFindReplacement(song); onDismiss() }) { Text("搜同款 / 换音源") }
+                }
                 TextButton(onClick = { onComments(song); onDismiss() }) { Text("查看评论") }
                 TextButton(onClick = { onDownload(song); onDismiss() }) { Text("下载") }
             }

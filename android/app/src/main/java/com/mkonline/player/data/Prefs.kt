@@ -40,6 +40,7 @@ data class Settings(
     val hotCommentsOnly: Boolean = false,
     val recommendDomain: String = "",
     val recommendToken: String = "",
+    val recommendSource: String = "auto",
     val recommendFavCount: Int = 20,
     val playMode: PlayMode = PlayMode.ORDER,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -68,6 +69,7 @@ class Prefs(context: Context) {
         hotCommentsOnly = sp.getBoolean("hotCommentsOnly", false),
         recommendDomain = sp.getString("recommendDomain", "") ?: "",
         recommendToken = sp.getString("recommendToken", "") ?: "",
+        recommendSource = (sp.getString("recommendSource", "auto") ?: "auto").ifBlank { "auto" },
         recommendFavCount = sp.getInt("recommendFavCount", 20).coerceAtLeast(1),
         playMode = PlayMode.fromInt(sp.getInt("playMode", 0)),
         themeMode = ThemeMode.fromInt(sp.getInt("themeMode", 0)),
@@ -86,6 +88,7 @@ class Prefs(context: Context) {
             .putBoolean("hotCommentsOnly", s.hotCommentsOnly)
             .putString("recommendDomain", s.recommendDomain)
             .putString("recommendToken", s.recommendToken)
+            .putString("recommendSource", s.recommendSource)
             .putInt("recommendFavCount", s.recommendFavCount)
             .putInt("playMode", s.playMode.ordinal)
             .putInt("themeMode", s.themeMode.ordinal)
@@ -293,5 +296,55 @@ class Prefs(context: Context) {
         }
         writeLocalRemovedUnlocked(removedList)
         true to (if (exists) "歌曲已在收藏中，已删除该记录" else "已恢复到收藏")
+    }
+
+    /**
+     * 原位替换本地收藏（对齐 api.php collections&action=replace）：
+     * - fromRemoved=false：在收藏列表中原位替换并保留原顺序，旧失效歌曲归档到 localRemoved
+     * - fromRemoved=true：将新歌曲加入收藏（去重）并删除 localRemoved 中的旧失效记录
+     */
+    fun replaceLocalCollection(
+        oldSong: Song,
+        newSong: Song,
+        fromRemoved: Boolean = false,
+    ): Pair<Boolean, String> = synchronized(localLock) {
+        val collections = readLocalCollectionsUnlocked()
+        val removedList = readLocalRemovedUnlocked()
+        val newExistsIdx = collections.indexOfFirst { it.key == newSong.key }
+
+        if (fromRemoved) {
+            if (newExistsIdx < 0) {
+                collections.add(0, newSong)
+                writeLocalCollectionsUnlocked(collections)
+            }
+            removedList.removeAll { it.song.key == oldSong.key }
+            writeLocalRemovedUnlocked(removedList)
+            return@synchronized true to (
+                if (newExistsIdx >= 0) "新音源已在收藏中，已清理原失效记录"
+                else "已替换为新音源并加入收藏"
+            )
+        }
+
+        val oldIdx = collections.indexOfFirst { it.key == oldSong.key }
+        if (oldIdx < 0) {
+            if (newExistsIdx < 0) {
+                collections.add(0, newSong)
+                writeLocalCollectionsUnlocked(collections)
+            }
+            return@synchronized true to "已将新音源加入收藏"
+        }
+
+        val archived = collections[oldIdx]
+        if (newExistsIdx >= 0 && newExistsIdx != oldIdx) {
+            collections.removeAt(oldIdx)
+        } else {
+            collections[oldIdx] = newSong
+        }
+        writeLocalCollectionsUnlocked(collections)
+
+        if (oldSong.key != newSong.key) {
+            addLocalRemovedUnlocked(archived)
+        }
+        true to "已原位替换为新音源"
     }
 }

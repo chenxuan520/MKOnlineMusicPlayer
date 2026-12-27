@@ -1,6 +1,9 @@
 package com.mkonline.player.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -44,6 +47,7 @@ class Api(private val prefs: Prefs) {
     companion object {
         /** 客户端内置默认音源（直连/离线模式固定使用，服务端模式拉取失败时作兜底）。 */
         val DEFAULT_SOURCES: List<SourceOption> = listOf(
+            SourceOption("all", "聚合"),
             SourceOption("netease", "网易云"),
             SourceOption("tencent", "QQ音乐"),
             SourceOption("joox", "JOOX"),
@@ -52,6 +56,8 @@ class Api(private val prefs: Prefs) {
             SourceOption("kuwo", "酷我"),
             SourceOption("audius", "Audius"),
         )
+
+        private val ASCII_ONLY_REGEX = Regex("""^[\u0020-\u007E]+$""")
     }
 
     private fun settings(): Settings = prefs.settings.value
@@ -178,7 +184,141 @@ class Api(private val prefs: Prefs) {
         keyword: String, source: String, page: Int = 1,
         count: Int = 20, filterVip: Boolean = true,
     ): List<Song> = withContext(Dispatchers.IO) {
+        if (source == "all") {
+            if (page > 1) return@withContext emptyList()
+            return@withContext aggregateSearchInternal(
+                keyword = keyword,
+                perSource = 3,
+                filterVip = filterVip,
+                excludeSource = "",
+            )
+        }
         searchBlocking(keyword, source, page, count, filterVip)
+    }
+
+    /** 跨其他音源搜索同款替代（排除歌曲原失效源，按反 DJ/Live/变速排序）。 */
+    suspend fun searchAlternatives(
+        song: Song,
+        perSource: Int = 3,
+        filterVip: Boolean = true,
+    ): List<Song> = withContext(Dispatchers.IO) {
+        val query = "${song.name} ${song.artist}".trim()
+        if (query.isEmpty()) return@withContext emptyList()
+        aggregateSearchInternal(
+            keyword = query,
+            perSource = perSource,
+            filterVip = filterVip,
+            excludeSource = song.source,
+            targetName = song.name,
+            targetArtist = song.artist,
+        )
+    }
+
+    private suspend fun aggregateSearchInternal(
+        keyword: String,
+        perSource: Int,
+        filterVip: Boolean,
+        excludeSource: String,
+        targetName: String = keyword,
+        targetArtist: String = "",
+    ): List<Song> {
+        if (!isDirect) {
+            val params = LinkedHashMap<String, String>().apply {
+                put("types", "search")
+                put("name", keyword)
+                put("source", "all")
+                put("pages", "1")
+                put("per_source", perSource.toString())
+                put("filter_vip", filterVip.toString())
+                if (excludeSource.isNotEmpty()) put("exclude_source", excludeSource)
+                if (targetName.isNotBlank()) put("target_name", targetName)
+                if (targetArtist.isNotBlank()) put("target_artist", targetArtist)
+            }
+            val body = postBlocking(params)
+            val list = runCatching { org.json.JSONArray(body) }
+                .getOrElse { throw ApiException("聚合搜索结果格式错误") }
+                .songList(Song::fromSearchJson)
+            return if (targetArtist.isNotEmpty()) SongMatcher.rankCandidates(list, targetName, targetArtist) else list
+        }
+
+        // 直连模式：协程并发搜多路音源，各源内部反 DJ/Live/变速打分后轮询交错合并
+        val sources = buildList {
+            add("joox")
+            add("netease")
+            add("bilibili")
+            add("kugou")
+            add("kuwo")
+            if (ASCII_ONLY_REGEX.matches(keyword)) add("audius")
+        }.filter { it != excludeSource }
+
+        val buckets = coroutineScope {
+            sources.map { src ->
+                async(Dispatchers.IO) {
+                    val raw = runCatching {
+                        direct.search(keyword, src, page = 1, count = 8, filterVip = filterVip)
+                    }.getOrDefault(emptyList())
+                    SongMatcher.rankCandidates(raw, targetName, targetArtist).take(perSource)
+                }
+            }.awaitAll().filter { it.isNotEmpty() }
+        }
+
+        val merged = ArrayList<Song>()
+        val seen = HashSet<String>()
+        for (round in 0 until perSource) {
+            for (bucket in buckets) {
+                val s = bucket.getOrNull(round) ?: continue
+                if (seen.add(s.key)) merged.add(s)
+            }
+        }
+        return merged
+    }
+
+    /**
+     * 智能推荐专用跨源择优匹配：
+     * 按配置的首选源优先搜索，用 [SongMatcher] 过滤 DJ / Live / 变速 / 伴奏版本；
+     * 若当前源无结果、429 限流或仅有低质变体，自动顺延下一个备选源。
+     */
+    suspend fun searchBestForRecommend(
+        name: String,
+        artist: String,
+        preferredSource: String,
+        filterVip: Boolean,
+        rateLimited: MutableSet<String>,
+    ): Song? = withContext(Dispatchers.IO) {
+        val query = "$name $artist".trim()
+        if (query.isEmpty()) return@withContext null
+        val defaultChain = listOf("joox", "netease", "bilibili", "kuwo")
+        val chain = if (preferredSource.isBlank() || preferredSource == "auto" || preferredSource == "all") {
+            defaultChain
+        } else {
+            buildList {
+                add(preferredSource)
+                defaultChain.forEach { if (it != preferredSource) add(it) }
+            }
+        }
+
+        var backup: Pair<Song, Int>? = null
+        for (src in chain) {
+            if (src in rateLimited) continue
+            val list = try {
+                searchBlocking(query, src, page = 1, count = 15, filterVip = filterVip)
+            } catch (e: ApiException) {
+                if (e.message?.contains("429") == true) {
+                    rateLimited.add(src)
+                }
+                emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val picked = SongMatcher.pickBestCandidate(list, name, artist) ?: continue
+            if (!SongMatcher.isLowQualityVariant(picked.second)) {
+                return@withContext picked.first
+            }
+            if (backup == null || picked.second > backup.second) {
+                backup = picked
+            }
+        }
+        backup?.first
     }
 
     // ---------- 播放地址 ----------
@@ -657,6 +797,40 @@ class Api(private val prefs: Prefs) {
         }
     }
 
+    /** 原位替换失效歌曲（或从失效清除记录替换为新音源并重新收藏）。 */
+    suspend fun collectionReplace(
+        oldSong: Song,
+        newSong: Song,
+        fromRemoved: Boolean = false,
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (isDirect) {
+            return@withContext prefs.replaceLocalCollection(oldSong, newSong, fromRemoved)
+        }
+        serverWriteMutex.withLock {
+            val o = jsonObject(
+                postBlocking(
+                    mapOf(
+                        "types" to "collections",
+                        "action" to "replace",
+                        "old_id" to oldSong.id,
+                        "old_source" to oldSong.source,
+                        "from_removed" to if (fromRemoved) "1" else "0",
+                        "id" to newSong.id,
+                        "source" to newSong.source,
+                        "name" to newSong.name,
+                        "artist" to newSong.artist,
+                        "album" to newSong.album,
+                        "pic" to newSong.pic,
+                        "url_id" to newSong.urlId.ifEmpty { newSong.id },
+                        "pic_id" to newSong.picId,
+                        "lyric_id" to newSong.lyricId.ifEmpty { newSong.id },
+                    )
+                )
+            )
+            o.optBoolean("success") to o.jsonStr("message")
+        }
+    }
+
     // ---------- 收藏互导（服务端 ↔ 本机） ----------
 
     /**
@@ -742,8 +916,8 @@ class Api(private val prefs: Prefs) {
         }
     }
 
-    /** @return Triple(status, 推荐歌名列表, 错误信息) */
-    suspend fun recommendPoll(taskId: String): Triple<String, List<String>, String> =
+    /** @return Triple(status, 推荐项列表(歌名 to 歌手), 错误信息) */
+    suspend fun recommendPoll(taskId: String): Triple<String, List<Pair<String, String>>, String> =
         withContext(Dispatchers.IO) {
             val (origin, token) = authedJson()
             val req = Request.Builder()
@@ -756,14 +930,18 @@ class Api(private val prefs: Prefs) {
                 if (!resp.isSuccessful) throw ApiException("查询任务状态失败: HTTP ${resp.code}")
                 val o = runCatching { JSONObject(text) }.getOrElse { throw ApiException("轮询返回格式错误") }
                 val status = o.jsonStr("status")
-                val names = ArrayList<String>()
+                val items = ArrayList<Pair<String, String>>()
                 o.optJSONObject("data")?.optJSONArray("items")?.let { arr ->
                     for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.jsonStr("name")
-                            ?.takeIf { it.isNotBlank() }?.let(names::add)
+                        val it = arr.optJSONObject(i) ?: continue
+                        val name = it.jsonStr("name").trim()
+                        if (name.isNotEmpty()) {
+                            val artist = it.jsonStr("artist").ifBlank { it.jsonStr("singer") }.trim()
+                            items.add(name to artist)
+                        }
                     }
                 }
-                Triple(status, names, o.jsonStr("error"))
+                Triple(status, items, o.jsonStr("error"))
             }
         }
 

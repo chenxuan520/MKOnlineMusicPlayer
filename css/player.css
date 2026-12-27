@@ -1460,3 +1460,49 @@ body {
     padding: 40px 0;
     font-size: 13px;
 }
+
+/* 音源标签与失效搜同款按钮 */
+.src-badge {
+    display: inline-block;
+    font-size: 10px;
+    line-height: 15px;
+    padding: 0 5px;
+    margin-right: 6px;
+    border-radius: 3px;
+    background: rgba(49, 194, 124, 0.16);
+    color: #31c27c;
+    vertical-align: middle;
+}
+
+.list-find-alt {
+    display: inline-block;
+    font-size: 11px;
+    line-height: 16px;
+    padding: 0 6px;
+    margin-left: 4px;
+    margin-right: 6px;
+    border-radius: 3px;
+    background: rgba(49, 194, 124, 0.22);
+    color: #31c27c;
+    cursor: pointer;
+    vertical-align: middle;
+}
+
+.list-find-alt:hover {
+    background: rgba(49, 194, 124, 0.35);
+}
+
+.coll-check-batch-alt {
+    display: inline-block;
+    margin-left: 12px;
+    padding: 1px 8px;
+    border-radius: 3px;
+    background: rgba(49, 194, 124, 0.25);
+    color: #31c27c;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.coll-check-batch-alt:hover {
+    background: rgba(49, 194, 124, 0.4);
+}

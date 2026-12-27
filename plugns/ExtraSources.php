@@ -1140,4 +1140,217 @@ class ExtraSources
         $s = preg_replace('/（[^）]*）/u', ' ', $s);
         return trim(preg_replace('/\s+/', ' ', $s));
     }
+
+    // ---------- 8. 候选歌曲打分（强过滤 DJ / Live / 变速 / 伴奏；翻唱仅轻扣） & 聚合搜索 ----------
+
+    private static function toLowerUtf8($text)
+    {
+        $s = (string)$text;
+        return function_exists('mb_strtolower') ? mb_strtolower($s, 'UTF-8') : strtolower($s);
+    }
+
+    private static function strContains($haystack, $needle)
+    {
+        if ($needle === '') return false;
+        return function_exists('mb_strpos')
+            ? (mb_strpos($haystack, $needle, 0, 'UTF-8') !== false)
+            : (strpos($haystack, $needle) !== false);
+    }
+
+    private static function normalizeMatchText($text)
+    {
+        $s = self::toLowerUtf8(trim((string)$text));
+        $s = preg_replace('/[\s\-_()（）【】\[\]《》\'",，.。!！?？·~～|｜\/\\\\]+/u', '', $s);
+        return $s;
+    }
+
+    /**
+     * 对候选歌曲做原版优先打分：
+     * - DJ / Remix / Live / 现场 / 变速 / 伴奏 / 3D环绕 等强扣分（-100），除非搜索词本身带该词
+     * - 翻唱 / cover 仅轻扣（-10），有原版优先原版，无原版时可正常采用
+     */
+    public static function scoreCandidate($song, $targetName, $targetArtist = '')
+    {
+        $rawName = isset($song['name']) ? (string)$song['name'] : '';
+        $rawAlbum = isset($song['album']) ? (string)$song['album'] : '';
+        $rawArtist = '';
+        if (isset($song['artist'])) {
+            $rawArtist = is_array($song['artist']) ? implode('/', $song['artist']) : (string)$song['artist'];
+        }
+
+        $haystack = self::toLowerUtf8($rawName . ' ' . $rawAlbum . ' ' . $rawArtist);
+        $queryLower = self::toLowerUtf8((string)$targetName . ' ' . (string)$targetArtist);
+
+        $score = 0;
+
+        // 强惩罚词分组：搜索词命中某组（如主动搜 DJ）时，不惩罚该组内同族词
+        $heavyGroups = array(
+            array('dj', '慢摇', '串烧', '电音版', '蹦迪', 'remix', 'mashup', '土嗨', '广场舞', '舞曲'),
+            array('live', '现场', '演唱会', '音乐节', '巡演', 'liveshow', '打歌'),
+            array('变速', '加速', '降速', '减速', '升调', '降调', '0.8x', '0.85x', '0.9x', '1.1x', '1.2x', '1.25x', '1.5x', 'speed up', 'sped up', 'slowed', 'nightcore'),
+            array('伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版'),
+        );
+        $hasKw = function ($text, $kw) {
+            if ($kw === 'dj' || $kw === 'live') {
+                return (bool)preg_match('/(?<![a-z])' . preg_quote($kw, '/') . '(?![a-z])/i', $text);
+            }
+            return ExtraSources::strContains($text, $kw);
+        };
+        foreach ($heavyGroups as $group) {
+            $queryHasGroup = false;
+            foreach ($group as $kw) {
+                if ($hasKw($queryLower, $kw)) {
+                    $queryHasGroup = true;
+                    break;
+                }
+            }
+            if ($queryHasGroup) {
+                continue;
+            }
+            $hit = false;
+            foreach ($group as $kw) {
+                if ($hasKw($haystack, $kw)) {
+                    $hit = true;
+                    break;
+                }
+            }
+            if ($hit) {
+                $score -= 100;
+                break;
+            }
+        }
+
+        // 轻惩罚词：翻唱（不阻断，仅在有原唱时排原唱后）
+        $mildKeywords = array('翻唱', 'cover', '原唱');
+        foreach ($mildKeywords as $kw) {
+            if (self::strContains($queryLower, $kw)) {
+                continue;
+            }
+            if (self::strContains($haystack, $kw)) {
+                $score -= 10;
+                break;
+            }
+        }
+
+        $normTarget = self::normalizeMatchText($targetName);
+        $normName = self::normalizeMatchText($rawName);
+        if ($normTarget !== '' && $normName !== '') {
+            if ($normName === $normTarget) {
+                $score += 50;
+            } elseif (self::strContains($normName, $normTarget)) {
+                $score += 25;
+            }
+        }
+
+        $normTargetArtist = self::normalizeMatchText($targetArtist);
+        $normArtist = self::normalizeMatchText($rawArtist);
+        if ($normTargetArtist !== '' && $normArtist !== '') {
+            if ($normArtist === $normTargetArtist || self::strContains($normArtist, $normTargetArtist) || self::strContains($normTargetArtist, $normArtist)) {
+                $score += 30;
+            }
+        }
+
+        if (trim($rawAlbum) !== '' && !self::strContains(self::toLowerUtf8($rawAlbum), '抖音')) {
+            $score += 10;
+        }
+
+        return $score;
+    }
+
+    /**
+     * 聚合搜索：多音源各取前 $perSource 首（每源内部先经反 DJ/Live/变速打分排序），再按轮询交错合并。
+     */
+    public function aggregateSearch($keyword, $perSource = 3, $filterVip = true, $excludeSource = '', $neteaseCookie = '', $targetName = '', $targetArtist = '')
+    {
+        $perSource = max(1, min(5, (int)$perSource));
+        $exclude = trim((string)$excludeSource);
+        $scoreTargetName = trim((string)$targetName) !== '' ? (string)$targetName : (string)$keyword;
+        $scoreTargetArtist = (string)$targetArtist;
+
+        $sources = array('joox', 'netease', 'bilibili', 'kugou', 'kuwo');
+        // 纯 ASCII 关键词（英文/电音等）顺带带上 Audius
+        if (preg_match('/^[\x20-\x7E]+$/', (string)$keyword)) {
+            $sources[] = 'audius';
+        }
+        if ($exclude !== '') {
+            $sources = array_values(array_filter($sources, function ($s) use ($exclude) {
+                return $s !== $exclude;
+            }));
+        }
+
+        $buckets = array();
+        foreach ($sources as $src) {
+            $items = array();
+            if ($src === 'netease' || $src === 'kugou') {
+                $api = new \Metowolf\Meting($src);
+                $api->format(true);
+                if ($src === 'netease' && $neteaseCookie !== '') {
+                    $api->cookie($neteaseCookie);
+                }
+                $raw = $api->search($keyword, array('page' => 1, 'limit' => 10));
+                $decoded = json_decode((string)$raw, true);
+                if (is_array($decoded)) {
+                    foreach ($decoded as $song) {
+                        if (!is_array($song)) continue;
+                        if ($filterVip) {
+                            if ($src === 'netease' && isset($song['fee']) && ($song['fee'] == 1 || $song['fee'] == 4)) {
+                                continue;
+                            }
+                            if ($src === 'kugou' && isset($song['privilege']) && $song['privilege'] != 0) {
+                                continue;
+                            }
+                        }
+                        $items[] = $song;
+                    }
+                }
+            } else {
+                $raw = $this->search($src, $keyword, 1, 8);
+                $decoded = json_decode((string)$raw, true);
+                if (is_array($decoded)) {
+                    $items = $decoded;
+                }
+            }
+
+            if (empty($items)) {
+                continue;
+            }
+
+            // 同源内先按反 DJ/Live/变速打分排序，保留最干净的前 $perSource 条
+            $scored = array();
+            foreach ($items as $idx => $song) {
+                $scored[] = array(
+                    'song' => $song,
+                    'score' => self::scoreCandidate($song, $scoreTargetName, $scoreTargetArtist),
+                    'idx' => $idx,
+                );
+            }
+            usort($scored, function ($a, $b) {
+                if ($a['score'] !== $b['score']) {
+                    return $b['score'] - $a['score'];
+                }
+                return $a['idx'] - $b['idx'];
+            });
+
+            $top = array();
+            foreach (array_slice($scored, 0, $perSource) as $row) {
+                $top[] = $row['song'];
+            }
+            $buckets[] = $top;
+        }
+
+        // 轮询交错合并，使每个音源的 Top1 排在最前面方便一眼对比试听
+        $merged = array();
+        $seen = array();
+        for ($round = 0; $round < $perSource; $round++) {
+            foreach ($buckets as $bucket) {
+                if (!isset($bucket[$round])) continue;
+                $song = $bucket[$round];
+                $key = (isset($song['source']) ? $song['source'] : '') . ':' . (isset($song['id']) ? $song['id'] : '');
+                if ($key === ':' || isset($seen[$key])) continue;
+                $seen[$key] = true;
+                $merged[] = $song;
+            }
+        }
+        return json_encode($merged);
+    }
 }

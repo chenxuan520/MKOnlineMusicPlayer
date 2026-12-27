@@ -5,6 +5,111 @@
  * 时间：2018-3-11
  *************************************************/
 
+// 音源中文展示名（用于聚合搜索/推荐/搜同款标签）
+function mkSourceLabel(src) {
+    var map = {
+        all: '聚合',
+        netease: '网易云',
+        tencent: 'QQ',
+        joox: 'JOOX',
+        bilibili: 'B站',
+        kugou: '酷狗',
+        kuwo: '酷我',
+        audius: 'Audius',
+        gd_netease: '网易云·GD'
+    };
+    return map[src] || src || '';
+}
+
+function mkNormalizeMatchText(str) {
+    return String(str || '').toLowerCase().replace(/[\s\-_()（）【】\[\]《》'",，.。!！?？·~～|｜\/\\]+/g, '');
+}
+
+// 候选歌曲原版优先打分（强过滤 DJ / Live / 变速 / 伴奏；翻唱仅轻扣 -10）
+function scoreSongCandidate(song, targetName, targetArtist) {
+    var name = String(song && song.name || '');
+    var album = String(song && song.album || '');
+    var artist = $.isArray(song && song.artist) ? song.artist.join('/') : String(song && song.artist || '');
+    var haystack = (name + ' ' + album + ' ' + artist).toLowerCase();
+    var queryLower = (String(targetName || '') + ' ' + String(targetArtist || '')).toLowerCase();
+
+    var score = 0;
+    var heavyGroups = [
+        ['dj', '慢摇', '串烧', '电音版', '蹦迪', 'remix', 'mashup', '土嗨', '广场舞', '舞曲'],
+        ['live', '现场', '演唱会', '音乐节', '巡演', 'liveshow', '打歌'],
+        ['变速', '加速', '降速', '减速', '升调', '降调', '0.8x', '0.85x', '0.9x', '1.1x', '1.2x', '1.25x', '1.5x', 'speed up', 'sped up', 'slowed', 'nightcore'],
+        ['伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版']
+    ];
+    function hasKw(text, kw) {
+        if (kw === 'dj' || kw === 'live') {
+            return new RegExp('(?:^|[^a-z])' + kw + '(?:$|[^a-z])', 'i').test(text);
+        }
+        return text.indexOf(kw) !== -1;
+    }
+    for (var g = 0; g < heavyGroups.length; g++) {
+        var grp = heavyGroups[g];
+        var queryHas = false;
+        for (var k = 0; k < grp.length; k++) {
+            if (hasKw(queryLower, grp[k])) { queryHas = true; break; }
+        }
+        if (queryHas) continue;
+        var hit = false;
+        for (var m = 0; m < grp.length; m++) {
+            if (hasKw(haystack, grp[m])) { hit = true; break; }
+        }
+        if (hit) {
+            score -= 100;
+            break;
+        }
+    }
+
+    var mildKeywords = ['翻唱', 'cover', '原唱'];
+    for (var j = 0; j < mildKeywords.length; j++) {
+        var mkw = mildKeywords[j];
+        if (queryLower.indexOf(mkw) !== -1) continue;
+        if (haystack.indexOf(mkw) !== -1) {
+            score -= 10;
+            break;
+        }
+    }
+
+    var normTarget = mkNormalizeMatchText(targetName);
+    var normName = mkNormalizeMatchText(name);
+    if (normTarget && normName) {
+        if (normName === normTarget) score += 50;
+        else if (normName.indexOf(normTarget) !== -1) score += 25;
+    }
+
+    var normTargetArtist = mkNormalizeMatchText(targetArtist);
+    var normArtist = mkNormalizeMatchText(artist);
+    if (normTargetArtist && normArtist) {
+        if (normArtist === normTargetArtist || normArtist.indexOf(normTargetArtist) !== -1 || normTargetArtist.indexOf(normArtist) !== -1) {
+            score += 30;
+        }
+    }
+
+    if (album.trim() && album.toLowerCase().indexOf('抖音') === -1) {
+        score += 10;
+    }
+    return score;
+}
+
+function pickBestRecommendSong(list, targetName, targetArtist) {
+    if (!$.isArray(list) || !list.length) return null;
+    var bestSong = null;
+    var bestScore = -999999;
+    for (var i = 0; i < list.length; i++) {
+        var s = list[i];
+        if (!s || !s.id) continue;
+        var sc = scoreSongCandidate(s, targetName, targetArtist);
+        if (sc > bestScore) {
+            bestScore = sc;
+            bestSong = s;
+        }
+    }
+    return bestSong ? { song: bestSong, score: bestScore } : null;
+}
+
 // 从服务端拉取可用搜索音源列表（api.php?types=sources）
 function ajaxLoadSources(callback) {
     $.ajax({
@@ -87,7 +192,7 @@ function ajaxSearch() {
                     url: null   // mp3链接
                 };
                 musicList[0].item.push(tempItem);   // 保存到搜索结果临时列表中
-                addItem(no, tempItem.name, tempItem.artist, tempItem.album);  // 在前端显示
+                addItem(no, tempItem.name, tempItem.artist, tempItem.album, tempItem.source);  // 在前端显示
             }
 
             rem.dislist = 0;    // 当前显示的是搜索列表
@@ -96,8 +201,8 @@ function ajaxSearch() {
             dataBox("list");    // 在主界面显示出播放列表
             refreshList();  // 刷新列表，添加正在播放样式
 
-            if(no < mkPlayer.loadcount) {
-                addListbar("nomore");  // 没加载满，说明已经加载完了
+            if(rem.source === 'all' || no < mkPlayer.loadcount) {
+                addListbar("nomore");  // 聚合搜索或未满页均不再分页
             } else {
                 addListbar("more");     // 还可以点击加载更多
             }
@@ -747,7 +852,7 @@ function pollRecommendTask(taskId, listIndex, loadingMsg, token, attempt) {
     }, delay);
 }
 
-// 处理推荐结果
+// 处理推荐结果（支持自定义推荐搜索源 + 反 DJ/Live/变速择优 + 跨源兜底 + 轻量节流防 JOOX 429）
 function processRecommendItems(items, listIndex, loadingMsg) {
     if (!items || items.length === 0) {
         layer.close(loadingMsg);
@@ -758,100 +863,145 @@ function processRecommendItems(items, listIndex, loadingMsg) {
     console.log("推荐服务返回的原始列表:", items);
 
     musicList[listIndex].item = []; // 清空原有列表
-    // 初始化数组，长度与items一致，用于按顺序存放结果
     var results = new Array(items.length);
-    var processedCount = 0;
     var totalItems = items.length;
+    var rateLimitedSources = {};
 
-    // 确定搜索源，默认网易云
-    var searchSource = rem.source || 'netease';
-
-    function checkDone() {
-        processedCount++;
-        if (processedCount >= totalItems) {
-            // 过滤掉未找到的（undefined或null）
-            var filtered = results.filter(function(item) { return item; });
-
-            // 按歌曲名字去重（忽略大小写和前后空格），保留首次出现以保持推荐顺序
-            var seen = {};
-            var deduped = [];
-            for (var i = 0; i < filtered.length; i++) {
-                var it = filtered[i];
-                var key = (it.name || '').trim().toLowerCase();
-                if (!key) {
-                    // 无有效名字，直接保留
-                    deduped.push(it);
-                    continue;
-                }
-                if (!seen[key]) {
-                    seen[key] = true;
-                    deduped.push(it);
-                }
-            }
-
-            musicList[listIndex].item = deduped;
-            musicList[listIndex]._recommendDirty = true;
-            layer.close(loadingMsg);
-
-            // 切换到推荐列表并显示
-            rem.dislist = listIndex;
-            loadList(listIndex);
-            listClick(0);
-
-            layer.msg('智能推荐已更新，已自动播放第一首');
+    // 构建推荐搜索源优先级列表
+    var prefSource = (mkPlayer.recommendSource && mkPlayer.recommendSource.trim()) ? mkPlayer.recommendSource.trim() : 'auto';
+    var defaultChain = ['joox', 'netease', 'bilibili', 'kuwo'];
+    var sourceChain;
+    if (prefSource === 'auto' || prefSource === 'all') {
+        sourceChain = defaultChain.slice();
+    } else {
+        sourceChain = [prefSource];
+        for (var scIdx = 0; scIdx < defaultChain.length; scIdx++) {
+            if (defaultChain[scIdx] !== prefSource) sourceChain.push(defaultChain[scIdx]);
         }
     }
 
-    items.forEach(function(item, index) {
-        // 对每一项进行搜索
-        // 注意：搜索接口需要一一调用
-        searchAndAddSong(item.name, searchSource, function(song) {
-            results[index] = song; // 按原顺序存放
-            checkDone();
+    function finishAll() {
+        var filtered = results.filter(function(item) { return item; });
+        var seen = {};
+        var deduped = [];
+        for (var i = 0; i < filtered.length; i++) {
+            var it = filtered[i];
+            var key = (it.name || '').trim().toLowerCase();
+            if (!key) {
+                deduped.push(it);
+                continue;
+            }
+            if (!seen[key]) {
+                seen[key] = true;
+                deduped.push(it);
+            }
+        }
+
+        musicList[listIndex].item = deduped;
+        musicList[listIndex]._recommendDirty = true;
+        layer.close(loadingMsg);
+
+        if (deduped.length === 0) {
+            layer.msg('未能匹配到可播放的推荐歌曲');
+            return;
+        }
+
+        rem.dislist = listIndex;
+        loadList(listIndex);
+        listClick(0);
+
+        layer.msg('智能推荐已更新（共 ' + deduped.length + ' 首），已自动播放第一首');
+    }
+
+    // 顺序限流处理，避免一口气并发 15 首把 JOOX 刷出 429
+    var cursor = 0;
+    function processNext() {
+        if (cursor >= totalItems) {
+            finishAll();
+            return;
+        }
+        var idx = cursor++;
+        var item = items[idx] || {};
+        var name = String(item.name || '').trim();
+        var artist = String(item.artist || item.singer || '').trim();
+        if (!name) {
+            processNext();
+            return;
+        }
+        searchBestSongAcrossSources(name, artist, sourceChain, rateLimitedSources, function(song) {
+            results[idx] = song;
+            setTimeout(processNext, 180);
         });
-    });
+    }
+
+    processNext();
 }
 
-// 搜索单曲并返回结果（不操作UI）
-function searchAndAddSong(keyword, source, callback) {
-    // 增加搜索数量 count=20，防止开启VIP过滤时，前几个结果全部被过滤导致无结果
-    $.ajax({
-        type: mkPlayer.method,
-        url: mkPlayer.api,
-        data: "types=search&count=20&source=" + encodeURIComponent(source) + "&pages=1&name=" + encodeURIComponent(keyword) + "&filter_vip=" + mkPlayer.filterVip,
-        dataType: mkPlayer.dataType,
-        success: function(jsonData) {
-             if (jsonData && jsonData.length > 0) {
-                // api.php 后端已根据 filter_vip 参数进行了过滤
-                // 即使过滤后，我们也取第一个结果
-                var chosenData = jsonData[0];
+function buildSongFromSearchItem(chosenData) {
+    var song = {
+        id: chosenData.id,
+        name: chosenData.name,
+        artist: $.isArray(chosenData.artist) ? chosenData.artist.join('/') : (chosenData.artist || ''),
+        album: chosenData.album || '',
+        source: chosenData.source,
+        url_id: chosenData.url_id || chosenData.id,
+        pic_id: chosenData.pic_id || '',
+        lyric_id: chosenData.lyric_id || chosenData.id,
+        pic: chosenData.pic || null,
+        url: null
+    };
+    if (chosenData.fee !== undefined) song.fee = chosenData.fee;
+    if (chosenData.pay !== undefined) song.pay = chosenData.pay;
+    if (chosenData.privilege !== undefined) song.privilege = chosenData.privilege;
+    return song;
+}
 
-                // 构造歌曲对象
-                var song = {
-                    id: chosenData.id,
-                    name: chosenData.name,
-                    artist: $.isArray(chosenData.artist) ? chosenData.artist.join('/') : (chosenData.artist || ''),
-                    album: chosenData.album,
-                    source: chosenData.source,
-                    url_id: chosenData.url_id,
-                    pic_id: chosenData.pic_id,
-                    lyric_id: chosenData.lyric_id,
-                    pic: chosenData.pic || null,
-                    url: null
-                };
+// 按优先级跨源搜索单曲：过滤 DJ / Live / 变速 / 伴奏；某源只有劣质版或 429 时自动切下一源
+function searchBestSongAcrossSources(name, artist, sourceChain, rateLimitedSources, callback) {
+    var query = artist ? (name + ' ' + artist) : name;
+    var srcIdx = 0;
+    var backupPick = null; // 记录分最高的低质备选（万一全源都只有劣质版才兜底）
 
-                // 保留源特定的 VIP/付费字段，防止信息丢失
-                if (chosenData.fee !== undefined) song.fee = chosenData.fee;
-                if (chosenData.pay !== undefined) song.pay = chosenData.pay;
-                if (chosenData.privilege !== undefined) song.privilege = chosenData.privilege;
-
-                callback(song);
-            } else {
-                callback(null); // 未找到
-            }
-        },
-        error: function() {
-            callback(null); // 出错
+    function trySource() {
+        while (srcIdx < sourceChain.length && rateLimitedSources[sourceChain[srcIdx]]) {
+            srcIdx++;
         }
-    });
+        if (srcIdx >= sourceChain.length) {
+            callback(backupPick ? buildSongFromSearchItem(backupPick.song) : null);
+            return;
+        }
+        var src = sourceChain[srcIdx++];
+        $.ajax({
+            type: mkPlayer.method,
+            url: mkPlayer.api,
+            data: "types=search&count=15&source=" + encodeURIComponent(src) + "&pages=1&name=" + encodeURIComponent(query) + "&filter_vip=" + mkPlayer.filterVip,
+            dataType: mkPlayer.dataType,
+            success: function(jsonData) {
+                var picked = pickBestRecommendSong(jsonData, name, artist);
+                if (picked) {
+                    if (picked.score >= 0) {
+                        callback(buildSongFromSearchItem(picked.song));
+                        return;
+                    }
+                    if (!backupPick || picked.score > backupPick.score) {
+                        backupPick = picked;
+                    }
+                }
+                trySource();
+            },
+            error: function(xhr) {
+                if (xhr && xhr.status === 429) {
+                    rateLimitedSources[src] = true;
+                }
+                trySource();
+            }
+        });
+    }
+
+    trySource();
+}
+
+// 保留兼容旧调用名
+function searchAndAddSong(keyword, source, callback) {
+    searchBestSongAcrossSources(keyword, '', [source || 'netease'], {}, callback);
 }

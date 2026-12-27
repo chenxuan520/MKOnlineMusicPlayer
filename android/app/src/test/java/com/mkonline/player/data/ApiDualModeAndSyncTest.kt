@@ -510,4 +510,72 @@ class ApiDualModeAndSyncTest {
         assertEquals(Api.DEFAULT_SOURCES, direct)
         assertEquals(0, serverHitCount.get())
     }
+
+    @Test
+    fun songMatcherFiltersDjLiveSpeedupWhileAllowingCovers() {
+        val studio = song("1", "joox", "晴天").copy(artist = "周杰伦", album = "叶惠美")
+        val cover = song("2", "netease", "晴天 (翻唱)").copy(artist = "某歌手", album = "翻唱集")
+        val dj = song("3", "kuwo", "晴天 (DJ慢摇版)").copy(artist = "DJ阿明", album = "抖音热歌")
+        val live = song("4", "netease", "晴天 (Live)").copy(artist = "周杰伦", album = "演唱会现场")
+        val speedup = song("5", "kugou", "晴天 (0.8x变速降调)").copy(artist = "周杰伦", album = "")
+
+        val ranked = SongMatcher.rankCandidates(listOf(dj, speedup, live, cover, studio), "晴天", "周杰伦")
+        assertEquals(listOf("1", "2"), ranked.take(2).map { it.id })
+        assertFalse(SongMatcher.isLowQualityVariant(SongMatcher.scoreCandidate(studio, "晴天", "周杰伦")))
+        assertFalse(SongMatcher.isLowQualityVariant(SongMatcher.scoreCandidate(cover, "晴天", "周杰伦")))
+        assertTrue(SongMatcher.isLowQualityVariant(SongMatcher.scoreCandidate(dj, "晴天", "周杰伦")))
+        assertTrue(SongMatcher.isLowQualityVariant(SongMatcher.scoreCandidate(live, "晴天", "周杰伦")))
+        assertTrue(SongMatcher.isLowQualityVariant(SongMatcher.scoreCandidate(speedup, "晴天", "周杰伦")))
+
+        // 用户主动搜 DJ 时不应被误判为低质
+        assertFalse(SongMatcher.isLowQualityVariant(SongMatcher.scoreCandidate(dj, "晴天 DJ", "")))
+    }
+
+    @Test
+    fun collectionReplaceInPlaceAndSmartRecommendCrossSourceFallback() = runBlocking {
+        // 1) 直连模式：本地原位替换保持顺序 + 旧歌归档到 removed + 从 removed 替换并加入收藏
+        prefs.update { it.copy(appMode = AppMode.DIRECT) }
+        val s1 = song("1", "netease", "歌A")
+        val s2 = song("2", "netease", "失效歌B")
+        val s3 = song("3", "netease", "歌C")
+        api.collectionAdd(s1)
+        api.collectionAdd(s2)
+        api.collectionAdd(s3)
+        // 当前顺序：[s3, s2, s1]
+        val replacement = song("j2", "joox", "失效歌B")
+        val (ok, _) = api.collectionReplace(s2, replacement, fromRemoved = false)
+        assertTrue(ok)
+        assertEquals(listOf(s3.key, replacement.key, s1.key), api.collectionsList().map { it.key })
+        assertEquals(listOf(s2.key), api.removedList().map { it.song.key })
+
+        // 从失效清除记录替换：加入新歌并删除 s2 的清除记录
+        val replacement2 = song("b2", "bilibili", "失效歌B")
+        assertTrue(api.collectionReplace(s2, replacement2, fromRemoved = true).first)
+        assertTrue(api.removedList().isEmpty())
+        assertTrue(api.collectionsList().any { it.key == replacement2.key })
+
+        // 2) 服务端模式：推荐跨源择优 — 首选源只有 DJ 版且 joox 返回 429 时，自动切到 bilibili 拿干净原版
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = parseForm(request.body.readUtf8())
+                return when (p["source"]) {
+                    "joox" -> MockResponse().setResponseCode(429).setBody("Too Many Requests")
+                    "netease" -> MockResponse().setResponseCode(200).setBody(
+                        """[{"id":"n1","name":"晴天 (DJ变速版)","artist":["DJ"],"album":"DJ","source":"netease","url_id":"n1","pic_id":"n1","lyric_id":"n1"}]"""
+                    )
+                    "bilibili" -> MockResponse().setResponseCode(200).setBody(
+                        """[{"id":"BV1BZbSzZEGT","name":"晴天","artist":["周杰伦"],"album":"叶惠美","source":"bilibili","url_id":"BV1BZbSzZEGT","pic_id":"BV1BZbSzZEGT","lyric_id":"BV1BZbSzZEGT"}]"""
+                    )
+                    else -> MockResponse().setResponseCode(200).setBody("[]")
+                }
+            }
+        }
+        prefs.update { it.copy(appMode = AppMode.SERVER, serverUrl = baseUrl, authenticated = true) }
+        val rateLimited = HashSet<String>()
+        val best = api.searchBestForRecommend("晴天", "周杰伦", preferredSource = "auto", filterVip = true, rateLimited = rateLimited)
+        assertTrue(best != null)
+        assertEquals("bilibili", best!!.source)
+        assertEquals("BV1BZbSzZEGT", best.id)
+        assertTrue("joox" in rateLimited)
+    }
 }

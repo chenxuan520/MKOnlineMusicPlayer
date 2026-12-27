@@ -104,7 +104,7 @@ fun AppNav(container: AppContainer) {
                 onOpenRecommend = { nav.navigate("recommend") },
                 onOpenComments = { song ->
                     val title = "${song.name} - ${song.artist}"
-                    nav.navigate("comments/${song.source}/${song.id}?name=${Uri.encode(title)}")
+                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
                 },
             )
         }
@@ -115,7 +115,7 @@ fun AppNav(container: AppContainer) {
                 onOpenQueue = { nav.navigate("queue") },
                 onOpenComments = { song ->
                     val title = "${song.name} - ${song.artist}"
-                    nav.navigate("comments/${song.source}/${song.id}?name=${Uri.encode(title)}")
+                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
                 },
             )
         }
@@ -146,7 +146,14 @@ fun AppNav(container: AppContainer) {
             )
         }
         composable("recommend") {
-            RecommendScreen(container = container, onBack = { nav.popBackStack() })
+            RecommendScreen(
+                container = container,
+                onBack = { nav.popBackStack() },
+                onOpenComments = { song ->
+                    val title = "${song.name} - ${song.artist}"
+                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                },
+            )
         }
     }
 }

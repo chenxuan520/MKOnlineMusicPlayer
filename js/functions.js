@@ -655,7 +655,8 @@ function musicInfo(list, index) {
     '<span class="info-btn" onclick="thisDownload(this)" data-list="' + list + '" data-index="' + index + '">下载</span>' +
     '<span style="margin-left: 10px" class="info-btn" onclick="thisDownloadLrc(this)" data-list="' + list + '" data-index="' + index + '">下载歌词</span>' +
     '<span style="margin-left: 10px" class="info-btn" onclick="thisDownloadPic(this)" data-list="' + list + '" data-index="' + index + '">下载封面</span>' +
-    '<span style="margin-left: 10px" class="info-btn" onclick="thisShare(this)" data-list="' + list + '" data-index="' + index + '">外链</span>';
+    '<span style="margin-left: 10px" class="info-btn" onclick="thisShare(this)" data-list="' + list + '" data-index="' + index + '">外链</span>' +
+    '<span style="margin-left: 10px" class="info-btn" onclick="thisFindReplacement(this)" data-list="' + list + '" data-index="' + index + '">搜同款</span>';
 
     // 仅移动端：从“右下角三个点”里提供收藏入口
     if (rem.isMobile) {
@@ -888,6 +889,7 @@ function settingsBox() {
                 $(layero).find("input[name='recommend-domain']").val(origin);
             }
             $(layero).find("input[name='recommend-token']").val(mkPlayer.recommendToken);
+            $(layero).find("select[name='recommend-source']").val(mkPlayer.recommendSource || 'auto');
 
             // 回填“参考收藏数量”（默认沿用历史行为：20）
             try {
@@ -986,6 +988,7 @@ function settingsBox() {
                 // 获取推荐服务设置
                 var recommendDomain = $(layero).find("input[name='recommend-domain']").val();
                 var recommendToken = $(layero).find("input[name='recommend-token']").val();
+                var recommendSource = $(layero).find("select[name='recommend-source']").val() || 'auto';
                 var recommendFavCountRaw = $(layero).find("input[name='recommend-fav-count']").val();
                 var recommendFavCount = parseInt(recommendFavCountRaw, 10);
                 if (isNaN(recommendFavCount) || recommendFavCount <= 0) {
@@ -1016,6 +1019,7 @@ function settingsBox() {
                 mkPlayer.skipVip = isSkipVip;
                 mkPlayer.recommendDomain = recommendDomain;
                 mkPlayer.recommendToken = recommendToken;
+                mkPlayer.recommendSource = recommendSource;
                 mkPlayer.recommendFavCount = recommendFavCount;
                 mkPlayer.checkRetry = checkRetry;
 
@@ -1032,6 +1036,7 @@ function settingsBox() {
                 playerSavedata('skipVip', mkPlayer.skipVip);
                 playerSavedata('recommendDomain', mkPlayer.recommendDomain);
                 playerSavedata('recommendToken', mkPlayer.recommendToken);
+                playerSavedata('recommendSource', mkPlayer.recommendSource);
                 playerSavedata('recommendFavCount', mkPlayer.recommendFavCount);
                 playerSavedata('checkRetry', mkPlayer.checkRetry);
                 playerSavedata('bgConfig', mkPlayer.bgConfig);
@@ -1873,14 +1878,15 @@ function addListhead() {
 }
 
 // 列表中新增一项
-// 参数：编号、名字、歌手、专辑
-function addItem(no, name, auth, album) {
+// 参数：编号、名字、歌手、专辑、可选音源标识
+function addItem(no, name, auth, album, source) {
+    var srcTag = source ? ('<span class="src-badge">' + mkEscapeHtml(typeof mkSourceLabel === 'function' ? mkSourceLabel(source) : source) + '</span>') : '';
     var html = '<div class="list-item" data-no="' + (no - 1) + '">' +
     '    <span class="list-num">' + no + '</span>' +
     '    <span class="list-mobile-menu"></span>' +
     '    <span class="music-album">' + mkEscapeHtml(album) + '</span>' +
     '    <span class="auth-name">' + mkEscapeHtml(auth) + '</span>' +
-    '    <span class="music-name">' + mkEscapeHtml(name) + '</span>' +
+    '    <span class="music-name">' + srcTag + mkEscapeHtml(name) + '</span>' +
     '</div>';
     rem.mainList.append(html);
 }
@@ -3067,6 +3073,7 @@ function markCollectionItem(index, status) {
     }
 
     $item.removeClass('check-pending check-ok check-fail');
+    $item.find('.list-find-alt').remove();
     if (status === 'pending') {
         $item.addClass('check-pending');
         $badge.text('检测中');
@@ -3076,6 +3083,13 @@ function markCollectionItem(index, status) {
     } else if (status === 'fail') {
         $item.addClass('check-fail');
         $badge.text('✗ 失效');
+        var $altBtn = $('<span class="list-find-alt" title="跨音源搜索可播同款并原位替换">搜同款</span>');
+        $altBtn.on('click', function(e) {
+            e.stopPropagation();
+            findReplacementForCollection(index);
+            return false;
+        });
+        $badge.after($altBtn);
     }
 }
 
@@ -3087,8 +3101,10 @@ function updateCheckButton() {
     if (st && st.running) {
         $btn.text('检测中 ' + st.done + '/' + st.total + '（点击停止）');
     } else if (st && st.phase === 'done' && st.failCount > 0) {
-        // “移除”态：额外给一个可独立点击的 ✕，用于手动清除检测结果（不删歌、不刷新列表）
+        // “移除”态：提供“批量搜同款”与“移除失效”两个动作 + 手动清除标记 ✕
         $btn.html('移除 ' + st.failCount + ' 首失效收藏' +
+                  '<span class="coll-check-batch-alt" title="自动为全部失效歌曲聚合搜索替换候选" ' +
+                  'onclick="event.stopPropagation(); openBatchReplaceModal(); return false;">批量搜同款</span>' +
                   '<span class="coll-check-cancel" title="清除检测结果" ' +
                   'onclick="event.stopPropagation(); cancelCollectionsCheck(); return false;">✕</span>');
     } else {
@@ -3271,8 +3287,409 @@ function cancelCollectionsCheck() {
     rem._collCheck = null;
     $('.list-item').removeClass('check-pending check-ok check-fail');
     $('.list-check-badge').remove();
+    $('.list-find-alt').remove();
     updateCheckButton();
     layer.msg('已清除检测结果');
+}
+
+// ===================== 失效歌曲“搜同款”与原位替换 =====================
+
+function thisFindReplacement(obj) {
+    var list = $(obj).data("list");
+    var index = $(obj).data("index");
+    var music = null;
+    if (list == -1) {
+        music = $('.list-item[data-no="' + index + '"]').data('music');
+    } else if (list >= 0 && musicList[list] && musicList[list].item && musicList[list].item[index]) {
+        music = musicList[list].item[index];
+    } else {
+        music = $('.list-item[data-no="' + index + '"]').data('music');
+    }
+    if (!music) {
+        layer.msg('歌曲信息获取失败');
+        return;
+    }
+    var inCollections = (list == -1) || (list >= 0 && musicList[list] && musicList[list].id === 'collections');
+    layer.closeAll('dialog');
+    openFindReplacementModal(music, false, inCollections);
+}
+
+function findReplacementForCollection(index) {
+    if (!(rem.dislist >= 0 && musicList[rem.dislist] && musicList[rem.dislist].id === 'collections')) return;
+    var music = musicList[rem.dislist].item[index];
+    if (!music) return;
+    openFindReplacementModal(music, false, true);
+}
+
+function removedFindReplacement(index) {
+    var m = (rem._removedList || [])[index];
+    if (!m) return;
+    openFindReplacementModal(m, true, true);
+}
+
+// 试听单首候选歌曲（插入到正在播放列表末尾并立刻播放，不影响原收藏）
+function auditionCandidateSong(song) {
+    if (!song || !song.id) return;
+    var targetIdx = -1;
+    for (var i = 0; i < musicList[1].item.length; i++) {
+        if (musicList[1].item[i].id == song.id && musicList[1].item[i].source == song.source) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx === -1) {
+        musicList[1].item.push(song);
+        targetIdx = musicList[1].item.length - 1;
+    }
+    rem.playlist = 1;
+    playList(targetIdx);
+}
+
+// 执行后端 collections&action=replace（原位替换或从清除记录替换并加入收藏）
+function performCollectionReplace(oldSong, newSong, fromRemoved, onDone) {
+    var artistStr = $.isArray(newSong.artist) ? newSong.artist.join('/') : (newSong.artist || '');
+    $.ajax({
+        type: mkPlayer.method,
+        url: mkPlayer.api,
+        data: "types=collections&action=replace" +
+              "&old_id=" + encodeURIComponent(oldSong.id) +
+              "&old_source=" + encodeURIComponent(oldSong.source) +
+              "&from_removed=" + (fromRemoved ? '1' : '0') +
+              "&id=" + encodeURIComponent(newSong.id) +
+              "&source=" + encodeURIComponent(newSong.source) +
+              "&name=" + encodeURIComponent(newSong.name || '') +
+              "&artist=" + encodeURIComponent(artistStr) +
+              "&album=" + encodeURIComponent(newSong.album || '') +
+              "&pic=" + encodeURIComponent(newSong.pic || '') +
+              "&url_id=" + encodeURIComponent(newSong.url_id || newSong.id) +
+              "&pic_id=" + encodeURIComponent(newSong.pic_id || '') +
+              "&lyric_id=" + encodeURIComponent(newSong.lyric_id || newSong.id),
+        dataType: mkPlayer.dataType,
+        success: function(res) {
+            if (typeof onDone === 'function') onDone(!!(res && res.success), (res && res.message) || '');
+        },
+        error: function(xhr) {
+            if (typeof onDone === 'function') onDone(false, '替换请求失败 - ' + xhr.status);
+        }
+    });
+}
+
+// 单首“搜同款”弹窗：跨其他音源聚合检索，支持试听与一键原位替换/加入收藏
+function openFindReplacementModal(oldSong, fromRemoved, replaceMode) {
+    var artist = $.isArray(oldSong.artist) ? oldSong.artist.join('/') : (oldSong.artist || '');
+    var query = $.trim((oldSong.name || '') + (artist ? (' ' + artist) : ''));
+    if (!query) {
+        layer.msg('缺少歌名信息');
+        return;
+    }
+
+    var state = { oldSong: oldSong, fromRemoved: !!fromRemoved, replaceMode: !!replaceMode, candidates: [], busy: false };
+    rem._replaceModal = state;
+
+    var layerIdx = layer.open({
+        type: 1,
+        title: '搜同款：' + mkEscapeHtml(oldSong.name || ''),
+        area: (document.documentElement.clientWidth < 520 ? ['94%', '74%'] : ['500px', '74%']),
+        shade: [0.25, '#000'],
+        shadeClose: true,
+        content: '<div class="removed-box">' +
+                 '    <div class="removed-tips" id="replace-tips">正在跨音源搜索「' + mkEscapeHtml(query) + '」...</div>' +
+                 '    <div class="removed-list" id="replace-list-body"><div class="removed-empty">搜索中，请稍候...</div></div>' +
+                 '</div>',
+        success: function() {
+            $.ajax({
+                type: mkPlayer.method,
+                url: mkPlayer.api,
+                data: "types=search&source=all&per_source=3&exclude_source=" + encodeURIComponent(oldSong.source || '') +
+                      "&name=" + encodeURIComponent(query) +
+                      "&target_name=" + encodeURIComponent(oldSong.name || '') +
+                      "&target_artist=" + encodeURIComponent(artist) +
+                      "&filter_vip=" + mkPlayer.filterVip,
+                dataType: mkPlayer.dataType,
+                success: function(arr) {
+                    if (rem._replaceModal !== state) return;
+                    var list = $.isArray(arr) ? arr : [];
+                    var songs = [];
+                    for (var i = 0; i < list.length; i++) {
+                        if (list[i] && list[i].id) songs.push(buildSongFromSearchItem(list[i]));
+                    }
+                    if (typeof scoreSongCandidate === 'function' && songs.length > 1) {
+                        songs.sort(function(a, b) {
+                            return scoreSongCandidate(b, oldSong.name || '', artist) - scoreSongCandidate(a, oldSong.name || '', artist);
+                        });
+                    }
+                    state.candidates = songs;
+                    var $body = $('#replace-list-body');
+                    if (!$body.length) return;
+                    if (!songs.length) {
+                        $('#replace-tips').text('未找到可替换的同款歌曲');
+                        $body.html('<div class="removed-empty">未搜到其他音源的同款版本</div>');
+                        return;
+                    }
+                    $('#replace-tips').text('共找到 ' + songs.length + ' 条跨源候选（已过滤 DJ/Live/变速优先排序）');
+                    var actionLabel = fromRemoved ? '替换并收藏' : (replaceMode ? '原位替换' : '收藏此版');
+                    var html = '';
+                    for (var j = 0; j < songs.length; j++) {
+                        var s = songs[j];
+                        var srcName = typeof mkSourceLabel === 'function' ? mkSourceLabel(s.source) : s.source;
+                        html += '<div class="removed-item">' +
+                                '    <div class="removed-info">' +
+                                '        <div class="removed-title"><span class="src-badge">' + mkEscapeHtml(srcName) + '</span>' + mkEscapeHtml(s.name) + '</div>' +
+                                '        <div class="removed-time">' + mkEscapeHtml(s.artist || '未知歌手') + (s.album ? (' · ' + mkEscapeHtml(s.album)) : '') + '</div>' +
+                                '    </div>' +
+                                '    <div class="removed-ops">' +
+                                '        <span class="removed-op" onclick="replaceModalAudition(' + j + ')">试听</span>' +
+                                '        <span class="removed-op" onclick="replaceModalApply(' + j + ',' + layerIdx + ')">' + actionLabel + '</span>' +
+                                '    </div>' +
+                                '</div>';
+                    }
+                    $body.html(html);
+                },
+                error: function(xhr) {
+                    if (rem._replaceModal !== state) return;
+                    $('#replace-tips').text('搜索失败 - ' + xhr.status);
+                    $('#replace-list-body').html('<div class="removed-empty">跨源搜索失败，请稍后重试</div>');
+                }
+            });
+        },
+        end: function() {
+            if (rem._replaceModal === state) rem._replaceModal = null;
+        }
+    });
+}
+
+function replaceModalAudition(idx) {
+    var st = rem._replaceModal;
+    if (!st || !st.candidates[idx]) return;
+    auditionCandidateSong(st.candidates[idx]);
+    layer.msg('开始试听：' + mkEscapeHtml(st.candidates[idx].name || ''));
+}
+
+function replaceModalApply(idx, layerIdx) {
+    var st = rem._replaceModal;
+    if (!st || st.busy || !st.candidates[idx]) return;
+    var cand = st.candidates[idx];
+    st.busy = true;
+    var loading = layer.msg('正在替换…', { icon: 16, time: 0, shade: 0.1 });
+
+    if (!st.replaceMode && !st.fromRemoved) {
+        // 非收藏场景：直接收藏选中版本
+        $.ajax({
+            type: mkPlayer.method,
+            url: mkPlayer.api,
+            data: "types=collections&action=add" +
+                  "&id=" + encodeURIComponent(cand.id) +
+                  "&source=" + encodeURIComponent(cand.source) +
+                  "&name=" + encodeURIComponent(cand.name || '') +
+                  "&artist=" + encodeURIComponent(cand.artist || '') +
+                  "&album=" + encodeURIComponent(cand.album || '') +
+                  "&pic=" + encodeURIComponent(cand.pic || '') +
+                  "&url_id=" + encodeURIComponent(cand.url_id || cand.id) +
+                  "&pic_id=" + encodeURIComponent(cand.pic_id || '') +
+                  "&lyric_id=" + encodeURIComponent(cand.lyric_id || cand.id),
+            dataType: mkPlayer.dataType,
+            complete: function() { layer.close(loading); st.busy = false; },
+            success: function(res) {
+                layer.msg((res && res.message) || '已收藏');
+                if (res && res.success) layer.close(layerIdx);
+            },
+            error: function() { layer.msg('收藏失败'); }
+        });
+        return;
+    }
+
+    performCollectionReplace(st.oldSong, cand, st.fromRemoved, function(ok, msg) {
+        layer.close(loading);
+        st.busy = false;
+        layer.msg(msg || (ok ? '替换成功' : '替换失败'));
+        if (ok) {
+            layer.close(layerIdx);
+            if (st.fromRemoved) {
+                refreshRemovedList();
+            }
+            if (rem.dislist >= 0 && musicList[rem.dislist] && musicList[rem.dislist].id === 'collections') {
+                loadCollections();
+            }
+        }
+    });
+}
+
+// 批量“搜同款”预览弹窗：逐首为失效收藏查找最优替代，支持勾选/试听/切换候选/一键替换
+function openBatchReplaceModal() {
+    var checkSt = rem._collCheck;
+    var failedItems = (checkSt && checkSt.failedItems) ? checkSt.failedItems.slice() : [];
+    if (!failedItems.length) {
+        layer.msg('当前没有失效歌曲');
+        return;
+    }
+
+    var state = { rows: [], running: true, applying: false };
+    rem._batchReplace = state;
+
+    var layerIdx = layer.open({
+        type: 1,
+        title: '批量搜同款（' + failedItems.length + ' 首失效）',
+        area: (document.documentElement.clientWidth < 540 ? ['95%', '78%'] : ['560px', '78%']),
+        shade: [0.25, '#000'],
+        shadeClose: false,
+        content: '<div class="removed-box">' +
+                 '    <div class="removed-tips" id="batch-replace-tips">正在逐首聚合搜索替代音源（0/' + failedItems.length + '）...</div>' +
+                 '    <div class="removed-list" id="batch-replace-body"></div>' +
+                 '    <div class="removed-footer">' +
+                 '        <button type="button" class="layui-btn layui-btn-sm" id="batch-replace-confirm" disabled>确认替换所选</button>' +
+                 '    </div>' +
+                 '</div>',
+        cancel: function() {
+            if (state.applying) {
+                layer.msg('正在执行替换，请稍候…');
+                return false;
+            }
+        },
+        success: function() {
+            $('#batch-replace-confirm').on('click', function() { applyBatchReplace(layerIdx); });
+            var idx = 0;
+            function nextSearch() {
+                if (rem._batchReplace !== state) return;
+                if (idx >= failedItems.length) {
+                    state.running = false;
+                    var foundCnt = state.rows.filter(function(r) { return r.candidates.length > 0; }).length;
+                    $('#batch-replace-tips').text('搜索完成：' + foundCnt + '/' + failedItems.length + ' 首找到同款替代（可试听或点“换一条”调整）');
+                    $('#batch-replace-confirm').prop('disabled', foundCnt === 0);
+                    return;
+                }
+                var oldSong = failedItems[idx++];
+                var artist = $.isArray(oldSong.artist) ? oldSong.artist.join('/') : (oldSong.artist || '');
+                var q = $.trim((oldSong.name || '') + (artist ? (' ' + artist) : ''));
+                $('#batch-replace-tips').text('正在搜索替代音源 ' + idx + '/' + failedItems.length + '：' + (oldSong.name || ''));
+                $.ajax({
+                    type: mkPlayer.method,
+                    url: mkPlayer.api,
+                    data: "types=search&source=all&per_source=2&exclude_source=" + encodeURIComponent(oldSong.source || '') +
+                          "&name=" + encodeURIComponent(q) +
+                          "&target_name=" + encodeURIComponent(oldSong.name || '') +
+                          "&target_artist=" + encodeURIComponent(artist) +
+                          "&filter_vip=" + mkPlayer.filterVip,
+                    dataType: mkPlayer.dataType,
+                    complete: function() { setTimeout(nextSearch, 220); },
+                    success: function(arr) {
+                        if (rem._batchReplace !== state) return;
+                        var cands = [];
+                        if ($.isArray(arr)) {
+                            for (var k = 0; k < arr.length; k++) {
+                                if (arr[k] && arr[k].id) cands.push(buildSongFromSearchItem(arr[k]));
+                            }
+                        }
+                        if (typeof scoreSongCandidate === 'function' && cands.length > 1) {
+                            cands.sort(function(a, b) {
+                                return scoreSongCandidate(b, oldSong.name || '', artist) - scoreSongCandidate(a, oldSong.name || '', artist);
+                            });
+                        }
+                        state.rows.push({
+                            oldSong: oldSong,
+                            candidates: cands,
+                            pickIdx: 0,
+                            checked: cands.length > 0
+                        });
+                        renderBatchReplaceRows();
+                    },
+                    error: function() {
+                        if (rem._batchReplace !== state) return;
+                        state.rows.push({ oldSong: oldSong, candidates: [], pickIdx: 0, checked: false });
+                        renderBatchReplaceRows();
+                    }
+                });
+            }
+            nextSearch();
+        },
+        end: function() {
+            if (rem._batchReplace === state) rem._batchReplace = null;
+        }
+    });
+}
+
+function renderBatchReplaceRows() {
+    var st = rem._batchReplace;
+    var $body = $('#batch-replace-body');
+    if (!st || !$body.length) return;
+    var html = '';
+    for (var i = 0; i < st.rows.length; i++) {
+        var r = st.rows[i];
+        var oldSrc = typeof mkSourceLabel === 'function' ? mkSourceLabel(r.oldSong.source) : r.oldSong.source;
+        if (!r.candidates.length) {
+            html += '<div class="removed-item">' +
+                    '    <div class="removed-info">' +
+                    '        <div class="removed-title"><span class="src-badge">' + mkEscapeHtml(oldSrc) + '</span>' + mkEscapeHtml(r.oldSong.name) + '</div>' +
+                    '        <div class="removed-time">未找到可用同款候选</div>' +
+                    '    </div>' +
+                    '</div>';
+            continue;
+        }
+        var c = r.candidates[r.pickIdx];
+        var newSrc = typeof mkSourceLabel === 'function' ? mkSourceLabel(c.source) : c.source;
+        html += '<div class="removed-item">' +
+                '    <label style="margin-right:8px;cursor:pointer;"><input type="checkbox" ' + (r.checked ? 'checked' : '') + ' onchange="batchReplaceToggle(' + i + ', this.checked)"></label>' +
+                '    <div class="removed-info">' +
+                '        <div class="removed-title">' + mkEscapeHtml(r.oldSong.name) + ' <span style="color:#999;">→</span> <span class="src-badge">' + mkEscapeHtml(newSrc) + '</span>' + mkEscapeHtml(c.name) + '</div>' +
+                '        <div class="removed-time">' + mkEscapeHtml(c.artist || '') + (c.album ? (' · ' + mkEscapeHtml(c.album)) : '') + '（候选 ' + (r.pickIdx + 1) + '/' + r.candidates.length + '）</div>' +
+                '    </div>' +
+                '    <div class="removed-ops">' +
+                '        <span class="removed-op" onclick="batchReplaceAudition(' + i + ')">试听</span>' +
+                (r.candidates.length > 1 ? ('<span class="removed-op" onclick="batchReplaceCycle(' + i + ')">换一条</span>') : '') +
+                '    </div>' +
+                '</div>';
+    }
+    $body.html(html);
+}
+
+function batchReplaceToggle(i, checked) {
+    if (rem._batchReplace && rem._batchReplace.rows[i]) {
+        rem._batchReplace.rows[i].checked = !!checked;
+    }
+}
+
+function batchReplaceAudition(i) {
+    var st = rem._batchReplace;
+    if (!st || !st.rows[i]) return;
+    var r = st.rows[i];
+    if (r.candidates[r.pickIdx]) auditionCandidateSong(r.candidates[r.pickIdx]);
+}
+
+function batchReplaceCycle(i) {
+    var st = rem._batchReplace;
+    if (!st || !st.rows[i] || st.rows[i].candidates.length <= 1) return;
+    st.rows[i].pickIdx = (st.rows[i].pickIdx + 1) % st.rows[i].candidates.length;
+    renderBatchReplaceRows();
+}
+
+function applyBatchReplace(layerIdx) {
+    var st = rem._batchReplace;
+    if (!st || st.applying) return;
+    var selected = st.rows.filter(function(r) { return r.checked && r.candidates[r.pickIdx]; });
+    if (!selected.length) {
+        layer.msg('请至少勾选一首歌曲');
+        return;
+    }
+    st.applying = true;
+    var loading = layer.msg('正在批量替换…', { icon: 16, time: 0, shade: 0.1 });
+    var i = 0, okCnt = 0, failCnt = 0;
+
+    function nextApply() {
+        if (i >= selected.length) {
+            layer.close(loading);
+            st.applying = false;
+            layer.close(layerIdx);
+            rem._collCheck = null;
+            loadCollections();
+            layer.msg('批量替换完成：成功 ' + okCnt + ' 首' + (failCnt ? ('，失败 ' + failCnt + ' 首') : ''));
+            return;
+        }
+        var row = selected[i++];
+        performCollectionReplace(row.oldSong, row.candidates[row.pickIdx], false, function(ok) {
+            if (ok) okCnt++; else failCnt++;
+            nextApply();
+        });
+    }
+    nextApply();
 }
 
 // ===================== 失效清除记录 =====================
@@ -3351,6 +3768,7 @@ function refreshRemovedList() {
                         (time ? ('        <div class="removed-time">' + time + ' 移除</div>') : '') +
                         '    </div>' +
                         '    <div class="removed-ops">' +
+                        '        <span class="removed-op" onclick="removedFindReplacement(' + i + ')" title="跨音源搜索可播同款并加入收藏">搜同款</span>' +
                         '        <span class="removed-op" onclick="removedRestoreSong(' + i + ')" title="恢复到收藏列表">恢复</span>' +
                         '        <span class="removed-op del" onclick="removedRemoveSong(' + i + ')" title="仅删除这条记录">删除</span>' +
                         '    </div>' +

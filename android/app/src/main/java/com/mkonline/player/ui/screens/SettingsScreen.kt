@@ -2,11 +2,14 @@ package com.mkonline.player.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -300,6 +303,17 @@ fun SettingsScreen(container: AppContainer) {
 
         // 智能推荐
         SectionTitle("智能推荐")
+        Text(
+            "推荐默认搜索源（自动过滤 DJ / Live / 变速 / 伴奏）",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        RecommendSourceRow(
+            current = settings.recommendSource,
+            onSelect = { src ->
+                container.prefs.update { it.copy(recommendSource = src) }
+            },
+        )
         OutlinedTextField(
             value = recommendDomain,
             onValueChange = { recommendDomain = it },
@@ -399,6 +413,36 @@ private fun AppModeRow(
             onClick = { onSelect(AppMode.DIRECT) },
             label = { Text("直连模式（免服务端）") },
         )
+    }
+}
+
+@Composable
+private fun RecommendSourceRow(
+    current: String,
+    onSelect: (String) -> Unit,
+) {
+    val options = listOf(
+        "auto" to "自动多源",
+        "joox" to "JOOX",
+        "netease" to "网易云",
+        "bilibili" to "B站",
+        "kugou" to "酷狗",
+        "kuwo" to "酷我",
+        "tencent" to "QQ音乐",
+    )
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        items(options, key = { it.first }) { (id, label) ->
+            FilterChip(
+                selected = current == id,
+                onClick = { onSelect(id) },
+                label = { Text(label) },
+            )
+        }
     }
 }
 

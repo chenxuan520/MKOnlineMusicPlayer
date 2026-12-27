@@ -33,6 +33,7 @@ define('GD_MUSIC_API', 'https://music-api.gdstudio.xyz/api.php'); // 第三方 G
 // 搜索音源列表配置（服务端统一下发给 Web 端与 Android 服务端模式；调整顺序或 enabled 即可实时生效，无需重编客户端）
 // 若根目录存在 sources.json，则优先读取 sources.json
 $music_sources = array(
+    array('id' => 'all',        'name' => '聚合',      'enabled' => true),
     array('id' => 'netease',    'name' => '网易云',    'enabled' => true),
     array('id' => 'tencent',    'name' => 'QQ音乐',    'enabled' => true),
     array('id' => 'joox',       'name' => 'JOOX',      'enabled' => true),
@@ -264,6 +265,37 @@ switch($types)   // 根据请求的 Api，执行相应操作
         $limit = max(1, min(100, (int)getParam('count', 20)));  // 每页显示数量
         $pages = max(1, (int)getParam('pages', 1));  // 页码
         $filter_vip = getParam('filter_vip', 'true'); // 是否过滤 VIP 歌曲，默认过滤
+
+        if ($source === 'all') {
+            if ($pages > 1 || $s === '') {
+                echojson('[]');
+                break;
+            }
+            $excludeSource = getParam('exclude_source');
+            if ($excludeSource !== '') {
+                $excludeSource = ExtraSources::sanitizeSource($excludeSource);
+            }
+            $perSource = max(1, min(5, (int)getParam('per_source', 3)));
+            $targetName = getParam('target_name');
+            $targetArtist = getParam('target_artist');
+            $aggCacheKey = md5($s . '|' . $perSource . '|' . $filter_vip . '|' . $excludeSource . '|' . $targetName . '|' . $targetArtist);
+            if (defined('CACHE_PATH')) {
+                $cache = CACHE_PATH . 'all_search_' . $aggCacheKey . '.json';
+                if (file_exists($cache)) {
+                    $data = file_get_contents($cache);
+                } else {
+                    $data = $EXTRA->aggregateSearch($s, $perSource, $filter_vip === 'true', $excludeSource, $netease_cookie, $targetName, $targetArtist);
+                    $decodedAgg = json_decode($data, true);
+                    if (is_array($decodedAgg) && count($decodedAgg) > 0) {
+                        file_put_contents($cache, $data);
+                    }
+                }
+            } else {
+                $data = $EXTRA->aggregateSearch($s, $perSource, $filter_vip === 'true', $excludeSource, $netease_cookie, $targetName, $targetArtist);
+            }
+            echojson($data);
+            break;
+        }
 
         if(defined('CACHE_PATH')) {
             $cache = CACHE_PATH.$source.'_'.$types.'_'.md5($s).'_'.$pages.'_'.$limit.'.json';
@@ -736,6 +768,104 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 file_put_contents($removedFile, json_encode($removedList));
 
                 $response = array('success' => true, 'message' => $exists ? '歌曲已在收藏中，已删除该记录' : '已恢复到收藏');
+                break;
+
+            case 'replace': // 原位替换失效歌曲（不打乱收藏顺序，旧歌归档到 removed.json；也支持从失效记录替换并重新收藏）
+                $old_id = getParam('old_id');
+                $raw_old_source = getParam('old_source');
+                $raw_new_source = getParam('source');
+                $from_removed = getParam('from_removed') === '1';
+
+                if ($id === '' || $raw_new_source === '' || $old_id === '' || $raw_old_source === '') {
+                    $response = array('success' => false, 'message' => '替换参数不完整');
+                    break;
+                }
+                $old_source = ExtraSources::sanitizeSource($raw_old_source);
+
+                $newSong = array(
+                    'id' => $id,
+                    'name' => $name,
+                    'artist' => $artist,
+                    'album' => $album,
+                    'source' => $source,
+                    'url_id' => $url_id !== '' ? $url_id : $id,
+                    'pic_id' => $pic_id,
+                    'lyric_id' => $lyric_id !== '' ? $lyric_id : $id,
+                    'pic' => $pic
+                );
+
+                $removedList = array();
+                if (file_exists($removedFile)) {
+                    $removedList = json_decode(file_get_contents($removedFile), true);
+                    if (!is_array($removedList)) $removedList = array();
+                }
+
+                // 检查新歌是否已在收藏中
+                $newExistsIdx = -1;
+                foreach ($collections as $k => $sItem) {
+                    if ((string)$sItem['id'] === (string)$id && (string)$sItem['source'] === (string)$source) {
+                        $newExistsIdx = $k;
+                        break;
+                    }
+                }
+
+                if ($from_removed) {
+                    // 从失效清除记录替换：加入收藏（去重）并删除该条清除记录
+                    if ($newExistsIdx < 0) {
+                        array_push($collections, $newSong);
+                        file_put_contents($collectionFile, json_encode($collections));
+                    }
+                    foreach ($removedList as $k => $rItem) {
+                        if ((string)$rItem['id'] === (string)$old_id && (string)$rItem['source'] === (string)$old_source) {
+                            array_splice($removedList, $k, 1);
+                            break;
+                        }
+                    }
+                    file_put_contents($removedFile, json_encode($removedList));
+                    $response = array('success' => true, 'message' => $newExistsIdx >= 0 ? '新音源已在收藏中，已清理原失效记录' : '已替换为新音源并加入收藏');
+                } else {
+                    // 从收藏列表原位替换：保持顺序，把旧失效歌写入 removed.json 兜底
+                    $oldIdx = -1;
+                    $oldSong = null;
+                    foreach ($collections as $k => $sItem) {
+                        if ((string)$sItem['id'] === (string)$old_id && (string)$sItem['source'] === (string)$old_source) {
+                            $oldIdx = $k;
+                            $oldSong = $sItem;
+                            break;
+                        }
+                    }
+                    if ($oldIdx < 0) {
+                        // 旧歌已不在收藏中，直接追加新歌
+                        if ($newExistsIdx < 0) {
+                            array_push($collections, $newSong);
+                            file_put_contents($collectionFile, json_encode($collections));
+                        }
+                        $response = array('success' => true, 'message' => '已将新音源加入收藏');
+                    } else {
+                        if ($newExistsIdx >= 0 && $newExistsIdx !== $oldIdx) {
+                            // 新歌已在收藏其他位置，移除旧失效条目即可
+                            array_splice($collections, $oldIdx, 1);
+                        } else {
+                            // 原位替换，保留原收藏顺序
+                            $collections[$oldIdx] = $newSong;
+                        }
+                        file_put_contents($collectionFile, json_encode($collections));
+
+                        // 旧失效歌归档至 removed.json（同 id+source 去重）
+                        if ($oldSong !== null && !((string)$old_id === (string)$id && (string)$old_source === (string)$source)) {
+                            foreach ($removedList as $k => $rItem) {
+                                if ((string)$rItem['id'] === (string)$old_id && (string)$rItem['source'] === (string)$old_source) {
+                                    array_splice($removedList, $k, 1);
+                                    break;
+                                }
+                            }
+                            $oldSong['removed_at'] = time();
+                            array_push($removedList, $oldSong);
+                            file_put_contents($removedFile, json_encode($removedList));
+                        }
+                        $response = array('success' => true, 'message' => '已原位替换为新音源');
+                    }
+                }
                 break;
 
             default:

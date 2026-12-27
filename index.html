@@ -41,7 +41,7 @@
     <link rel="stylesheet" type="text/css" href="css/jquery.mCustomScrollbar.min.css">
 
     <!-- 播放器样式表文件 -->
-    <link rel="stylesheet" type="text/css" href="css/player.css">
+    <link rel="stylesheet" type="text/css" href="css/player.css?v=20261227c">
 
     <!-- 小屏幕样式修复 -->
     <link rel="stylesheet" type="text/css" href="css/small.css">
@@ -158,10 +158,10 @@
 <script src="plugns/layui/layui.js"></script>
 
 <!-- 播放器主体功能模块 -->
-<script src="js/player.js?v=20261227"></script>
+<script src="js/player.js?v=20261227c"></script>
 
 <!-- 播放器数据加载模块 -->
-<script src="js/ajax.js?v=20261227b"></script>
+<script src="js/ajax.js?v=20261227c"></script>
 
 <!-- 播放器歌词解析模块 -->
 <script src="js/lyric.js"></script>
@@ -170,7 +170,7 @@
 <script src="js/musicList.js"></script>
 
 <!-- 封装函数及ui交互模块 -->
-<script src="js/functions.js?v=20261227b"></script>
+<script src="js/functions.js?v=20261227c"></script>
 
 <!-- 滚动条美化插件 -->
 <script src="js/jquery.mCustomScrollbar.concat.min.js"></script>
@@ -202,8 +202,9 @@
                 <button class="layui-btn" lay-submit type="submit">搜 索</button>
             </div>
             <div class="source-radio" id="music-source" style="display:flex;flex-wrap:wrap;gap:4px 8px;">
+                <label><input type="radio" name="source" value="all" title="聚合"></label>
                 <label><input type="radio" name="source" value="netease" checked title="网易云"></label>
-                <label><input type="radio" name="source" value="tencent" title="QQ"></label>
+                <label><input type="radio" name="source" value="tencent" title="QQ音乐"></label>
                 <label><input type="radio" name="source" value="joox" title="JOOX"></label>
                 <label><input type="radio" name="source" value="bilibili" title="B站"></label>
                 <label><input type="radio" name="source" value="kugou" title="酷狗"></label>
@@ -319,6 +320,22 @@
                         <input type="password" name="recommend-token" id="recommend-token-input" placeholder="Bearer Token" autocomplete="off" class="layui-input">
                         <span id="toggle-token-visibility" class="token-eye-icon token-eye-closed token-eye-btn" title="显示/隐藏Token"></span>
                     </div>
+                </div>
+            </div>
+
+            <div class="layui-form-item">
+                <label class="layui-form-label" style="width: 80px; padding: 9px 0; text-align: left;">推荐搜索源</label>
+                <div class="layui-input-block" style="margin-left: 90px;">
+                    <select name="recommend-source">
+                        <option value="auto">自动多源（JOOX → 网易云 → B站 → 酷我）</option>
+                        <option value="joox">JOOX（华语原版320k）</option>
+                        <option value="netease">网易云</option>
+                        <option value="bilibili">B站</option>
+                        <option value="kugou">酷狗</option>
+                        <option value="kuwo">酷我</option>
+                        <option value="tencent">QQ音乐</option>
+                    </select>
+                    <div class="layui-form-mid layui-word-aux" style="float: none; font-size: 12px;">自动过滤 DJ / Live / 变速 / 伴奏版本，当前源无原版时自动顺延下一音源</div>
                 </div>
             </div>
 

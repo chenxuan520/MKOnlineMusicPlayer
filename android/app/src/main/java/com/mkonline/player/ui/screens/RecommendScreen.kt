@@ -35,13 +35,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.mkonline.player.AppContainer
 import com.mkonline.player.data.Song
+import com.mkonline.player.data.SongMatcher
 import com.mkonline.player.ui.components.EmptyHint
 import com.mkonline.player.ui.components.LoadingBox
+import com.mkonline.player.ui.components.SongActionDialog
 import com.mkonline.player.ui.components.SongRow
+import com.mkonline.player.ui.components.rememberSongActions
+import com.mkonline.player.util.Downloads
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -52,12 +58,18 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RecommendScreen(container: AppContainer, onBack: () -> Unit) {
+fun RecommendScreen(
+    container: AppContainer,
+    onBack: () -> Unit,
+    onOpenComments: (Song) -> Unit = {},
+) {
     val api = container.api
     val pm = container.playerManager
     val settings by container.prefs.settings.collectAsState()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val current by pm.currentSong.collectAsState()
+    val (actionSong, setActionSong) = rememberSongActions()
 
     val results = remember { mutableStateListOf<Song>() }
     var status by remember { mutableStateOf("") }
@@ -94,33 +106,42 @@ fun RecommendScreen(container: AppContainer, onBack: () -> Unit) {
 
                 status = "正在生成推荐…"
                 var polls = 0
-                var recommendNames: List<String> = emptyList()
-                while (isActive && polls < 30) {
-                    delay(10_000)
+                var recommendItems: List<Pair<String, String>> = emptyList()
+                while (isActive && polls < 120) {
+                    delay(if (polls < 10) 300L else 1500L)
                     val (state, items, errMsg) = api.recommendPoll(taskId)
                     when (state) {
-                        "completed" -> { recommendNames = items; break }
+                        "completed" -> { recommendItems = items; break }
                         "failed" -> throw RuntimeException(errMsg.ifEmpty { "推荐任务失败" })
                         else -> status = "正在生成推荐…（${polls + 1}）"
                     }
                     polls++
                 }
-                if (recommendNames.isEmpty()) {
+                if (recommendItems.isEmpty()) {
                     throw RuntimeException("推荐结果为空")
                 }
 
-                // 逐首搜索匹配歌曲，限制前 15 首
-                val toSearch = recommendNames.take(15)
+                // 逐首跨源择优匹配（过滤 DJ / Live / 变速 / 伴奏；限流节流避免 JOOX 429）
+                val toSearch = recommendItems.take(15)
                 val seen = HashSet<String>()
-                for ((i, name) in toSearch.withIndex()) {
-                    status = "匹配歌曲 ${i + 1}/${toSearch.size}"
-                    val list = runCatching {
-                        api.search(name, source = "netease", page = 1, count = 20, filterVip = settings.filterVip)
-                    }.getOrDefault(emptyList())
-                    val first = list.firstOrNull() ?: continue
-                    val key = first.name.trim().lowercase()
-                    if (key.isNotEmpty() && !seen.add(key)) continue
-                    results.add(first)
+                val rateLimited = HashSet<String>()
+                for ((i, item) in toSearch.withIndex()) {
+                    val (name, artist) = item
+                    status = "匹配歌曲 ${i + 1}/${toSearch.size}：$name"
+                    val matched = api.searchBestForRecommend(
+                        name = name,
+                        artist = artist,
+                        preferredSource = settings.recommendSource,
+                        filterVip = settings.filterVip,
+                        rateLimited = rateLimited,
+                    )
+                    if (matched != null) {
+                        val key = matched.name.trim().lowercase()
+                        if (key.isEmpty() || seen.add(key)) {
+                            results.add(matched)
+                        }
+                    }
+                    if (i < toSearch.lastIndex) delay(180L)
                 }
 
                 status = ""
@@ -130,6 +151,7 @@ fun RecommendScreen(container: AppContainer, onBack: () -> Unit) {
                     pm.toast("推荐已生成，共 ${results.size} 首")
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 error = e.message ?: "推荐生成失败"
             } finally {
                 running = false
@@ -161,10 +183,16 @@ fun RecommendScreen(container: AppContainer, onBack: () -> Unit) {
                     tint = MaterialTheme.colorScheme.primary,
                 )
                 Spacer(Modifier.padding(horizontal = 4.dp))
+                val recSrcLabel = if (settings.recommendSource == "auto") {
+                    "自动多源"
+                } else {
+                    SongMatcher.sourceDisplayName(settings.recommendSource)
+                }
                 Text(
-                    "根据收藏/历史生成",
+                    "源：$recSrcLabel · 过滤DJ/Live/变速",
                     modifier = Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
                 )
                 Button(onClick = ::generate, enabled = !running) {
                     Text(if (running) "生成中…" else "生成推荐")
@@ -215,11 +243,21 @@ fun RecommendScreen(container: AppContainer, onBack: () -> Unit) {
                             playing = current?.key == song.key,
                             index = i,
                             onClick = { pm.playAll(results.toList(), i) },
-                            onLongClick = {},
+                            onLongClick = { setActionSong(song) },
                         )
                     }
                 }
             }
         }
     }
+
+    SongActionDialog(
+        song = actionSong,
+        onDismiss = { setActionSong(null) },
+        onPlayNext = { pm.insertNext(it); pm.toast("已加入下一首播放") },
+        onComments = onOpenComments,
+        onDownload = { s ->
+            scope.launch { pm.toast(Downloads.start(context, container.api, s)) }
+        },
+    )
 }

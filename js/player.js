@@ -29,6 +29,7 @@ var mkPlayer = {
     hotCommentsOnly: false, // 默认关闭只看热门评论
     recommendDomain: '', // 推荐服务域名
     recommendToken: '', // 推荐服务 Token
+    recommendSource: 'auto', // 智能推荐默认搜索源：auto（多源择优）/ joox / netease / bilibili / kugou / kuwo / tencent
     recommendFavCount: 20, // 推荐时参考的收藏数量（默认沿用历史行为：20）
     checkRetry: 3, // “检测收藏”每首最多尝试次数（含首次，范围 1~5）
     bgConfig: { type: 'default', url: '' } // 背景设置配置
@@ -76,6 +77,12 @@ $(function() {
     var storedRecommendToken = playerReaddata('recommendToken');
     if (storedRecommendToken !== null && storedRecommendToken !== undefined) {
         mkPlayer.recommendToken = storedRecommendToken;
+    }
+
+    // 读取智能推荐默认搜索源
+    var storedRecommendSource = playerReaddata('recommendSource');
+    if (typeof storedRecommendSource === 'string' && storedRecommendSource.trim()) {
+        mkPlayer.recommendSource = storedRecommendSource.trim();
     }
 
     // 读取推荐时参考的收藏数量

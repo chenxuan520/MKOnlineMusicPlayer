@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -48,6 +49,7 @@ import com.mkonline.player.AppContainer
 import com.mkonline.player.data.AppMode
 import com.mkonline.player.data.RemovedSong
 import com.mkonline.player.data.Song
+import com.mkonline.player.data.SongMatcher
 import com.mkonline.player.ui.components.EmptyHint
 import com.mkonline.player.ui.components.LoadingBox
 import com.mkonline.player.ui.components.SongActionDialog
@@ -79,6 +81,8 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
     var refreshing by remember { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var showRemovedDialog by remember { mutableStateOf(false) }
+    var replaceTarget by remember { mutableStateOf<Pair<Song, Boolean>?>(null) }
+    var showBatchReplaceDialog by remember { mutableStateOf(false) }
     val current by pm.currentSong.collectAsState()
     val (actionSong, setActionSong) = rememberSongActions()
 
@@ -241,6 +245,12 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
                 },
                 actions = {
                     if (deadKeys.isNotEmpty()) {
+                        TextButton(
+                            onClick = { showBatchReplaceDialog = true },
+                            enabled = !removingDead && !detecting,
+                        ) {
+                            Text("搜同款")
+                        }
                         TextButton(onClick = ::removeDead, enabled = !removingDead) {
                             Text(
                                 if (removingDead) "删除中…" else "删失效 ${deadKeys.size}",
@@ -290,40 +300,48 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
                                 onClick = { pm.playAll(shown, i) },
                                 onLongClick = { setActionSong(song) },
                                 trailing = {
-                                    IconButton(
-                                        enabled = !removingDead && deletingKey == null,
-                                        onClick = {
-                                            if (removingDead || deletingKey != null) return@IconButton
-                                            deletingKey = song.key
-                                            scope.launch {
-                                                try {
-                                                    val isDead = song.key in deadKeys
-                                                    val (ok, msg) = api.collectionRemove(
-                                                        song,
-                                                        reason = if (isDead) "failed" else "",
-                                                    )
-                                                    if (ok) {
-                                                        list.removeAll { it.key == song.key }
-                                                        if (isDead) deadKeys = deadKeys - song.key
-                                                        pm.refreshFavorite()
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (song.key in deadKeys) {
+                                            TextButton(
+                                                onClick = { replaceTarget = song to false },
+                                                enabled = !removingDead && deletingKey == null,
+                                            ) { Text("搜同款") }
+                                        }
+                                        IconButton(
+                                            enabled = !removingDead && deletingKey == null,
+                                            onClick = {
+                                                if (removingDead || deletingKey != null) return@IconButton
+                                                deletingKey = song.key
+                                                scope.launch {
+                                                    try {
+                                                        val isDead = song.key in deadKeys
+                                                        val (ok, msg) = api.collectionRemove(
+                                                            song,
+                                                            reason = if (isDead) "failed" else "",
+                                                        )
+                                                        if (ok) {
+                                                            list.removeAll { it.key == song.key }
+                                                            if (isDead) deadKeys = deadKeys - song.key
+                                                            pm.refreshFavorite()
+                                                        }
+                                                        pm.toast(msg)
+                                                    } catch (e: Exception) {
+                                                        if (e is CancellationException) throw e
+                                                        pm.toast(e.message ?: "取消收藏失败")
+                                                    } finally {
+                                                        deletingKey = null
                                                     }
-                                                    pm.toast(msg)
-                                                } catch (e: Exception) {
-                                                    if (e is CancellationException) throw e
-                                                    pm.toast(e.message ?: "取消收藏失败")
-                                                } finally {
-                                                    deletingKey = null
                                                 }
-                                            }
-                                        },
-                                    ) {
-                                        // 检测出的失效歌曲删除键标红
-                                        Icon(
-                                            Icons.Default.Delete,
-                                            contentDescription = "取消收藏",
-                                            tint = if (song.key in deadKeys) MaterialTheme.colorScheme.error
-                                                   else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                            },
+                                        ) {
+                                            // 检测出的失效歌曲删除键标红
+                                            Icon(
+                                                Icons.Default.Delete,
+                                                contentDescription = "取消收藏",
+                                                tint = if (song.key in deadKeys) MaterialTheme.colorScheme.error
+                                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 },
                             )
@@ -342,6 +360,40 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
                 refresh()
                 pm.refreshFavorite()
             },
+            onFindReplacement = { song ->
+                showRemovedDialog = false
+                replaceTarget = song to true
+            },
+        )
+    }
+
+    replaceTarget?.let { (targetSong, fromRemoved) ->
+        FindReplacementDialog(
+            container = container,
+            oldSong = targetSong,
+            fromRemoved = fromRemoved,
+            onDismiss = { replaceTarget = null },
+            onReplaced = {
+                replaceTarget = null
+                deadKeys = deadKeys - targetSong.key
+                refresh()
+                pm.refreshFavorite()
+            },
+        )
+    }
+
+    if (showBatchReplaceDialog) {
+        val deadSongs = remember(list.size, deadKeys) { list.filter { it.key in deadKeys } }
+        BatchReplaceDialog(
+            container = container,
+            deadSongs = deadSongs,
+            onDismiss = { showBatchReplaceDialog = false },
+            onDone = { replacedKeys ->
+                showBatchReplaceDialog = false
+                deadKeys = deadKeys - replacedKeys
+                refresh()
+                pm.refreshFavorite()
+            },
         )
     }
 
@@ -353,18 +405,288 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
         onDownload = { s ->
             scope.launch { pm.toast(Downloads.start(context, container.api, s)) }
         },
+        onFindReplacement = { s -> replaceTarget = s to false },
+    )
+}
+
+/** 单首失效歌曲“搜同款”弹窗：跨其他音源聚合检索，支持试听与一键原位替换。 */
+@Composable
+private fun FindReplacementDialog(
+    container: AppContainer,
+    oldSong: Song,
+    fromRemoved: Boolean,
+    onDismiss: () -> Unit,
+    onReplaced: () -> Unit,
+) {
+    val api = container.api
+    val pm = container.playerManager
+    val settings by container.prefs.settings.collectAsState()
+    val scope = rememberCoroutineScope()
+
+    val candidates = remember { mutableStateListOf<Song>() }
+    var loading by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(oldSong.key) {
+        loading = true
+        error = null
+        try {
+            val found = api.searchAlternatives(oldSong, perSource = 3, filterVip = settings.filterVip)
+            candidates.clear()
+            candidates.addAll(found)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            error = e.message ?: "跨源搜索失败"
+        } finally {
+            loading = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = {
+            Text(
+                "搜同款：${oldSong.name}",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleMedium,
+            )
+        },
+        text = {
+            Box(Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 380.dp)) {
+                when {
+                    loading -> LoadingBox(true)
+                    error != null -> EmptyHint(error!!)
+                    candidates.isEmpty() -> EmptyHint("未找到其他音源的同款版本")
+                    else -> LazyColumn(Modifier.fillMaxWidth()) {
+                        itemsIndexed(items = candidates, key = { _, s -> s.key }) { i, cand ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "[${SongMatcher.sourceDisplayName(cand.source)}] ${cand.name}",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        listOf(cand.artist, cand.album).filter { it.isNotBlank() }.joinToString(" · "),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        pm.playSong(cand)
+                                        pm.toast("开始试听：${cand.name}")
+                                    },
+                                    enabled = !busy,
+                                ) { Text("试听") }
+                                TextButton(
+                                    onClick = {
+                                        if (busy) return@TextButton
+                                        busy = true
+                                        scope.launch {
+                                            try {
+                                                val (ok, msg) = api.collectionReplace(oldSong, cand, fromRemoved)
+                                                pm.toast(msg.ifEmpty { if (ok) "替换成功" else "替换失败" })
+                                                if (ok) onReplaced()
+                                            } catch (e: Exception) {
+                                                if (e is CancellationException) throw e
+                                                pm.toast(e.message ?: "替换失败")
+                                            } finally {
+                                                busy = false
+                                            }
+                                        }
+                                    },
+                                    enabled = !busy,
+                                ) { Text(if (fromRemoved) "替换收藏" else "替换") }
+                            }
+                            if (i < candidates.lastIndex) HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) { Text("关闭") }
+        },
+    )
+}
+
+private data class BatchReplaceRow(
+    val oldSong: Song,
+    val candidates: List<Song>,
+    val pickIndex: Int = 0,
+    val checked: Boolean = candidates.isNotEmpty(),
+)
+
+/** 批量“搜同款”预览弹窗：逐首为失效歌曲寻找跨源最优替换，支持勾选/试听/换一条/一键替换。 */
+@Composable
+private fun BatchReplaceDialog(
+    container: AppContainer,
+    deadSongs: List<Song>,
+    onDismiss: () -> Unit,
+    onDone: (Set<String>) -> Unit,
+) {
+    val api = container.api
+    val pm = container.playerManager
+    val settings by container.prefs.settings.collectAsState()
+    val scope = rememberCoroutineScope()
+
+    val rows = remember { mutableStateListOf<BatchReplaceRow>() }
+    var searching by remember { mutableStateOf(true) }
+    var progress by remember { mutableStateOf("准备搜索…") }
+    var applying by remember { mutableStateOf(false) }
+
+    LaunchedEffect(deadSongs) {
+        rows.clear()
+        searching = true
+        try {
+            for ((i, song) in deadSongs.withIndex()) {
+                progress = "搜索替代源 ${i + 1}/${deadSongs.size}：${song.name}"
+                val cands = try {
+                    api.searchAlternatives(song, perSource = 2, filterVip = settings.filterVip)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    emptyList()
+                }
+                rows.add(BatchReplaceRow(oldSong = song, candidates = cands))
+                if (i < deadSongs.lastIndex) kotlinx.coroutines.delay(200L)
+            }
+            val hit = rows.count { it.candidates.isNotEmpty() }
+            progress = "完成：$hit/${deadSongs.size} 首找到可替换同款"
+        } finally {
+            searching = false
+        }
+    }
+
+    val selectedCount = rows.count { it.checked && it.candidates.isNotEmpty() }
+
+    AlertDialog(
+        onDismissRequest = { if (!applying) onDismiss() },
+        title = {
+            Column {
+                Text("批量搜同款 (${deadSongs.size})", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    progress,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        text = {
+            Box(Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 380.dp)) {
+                if (rows.isEmpty() && searching) {
+                    LoadingBox(true)
+                } else {
+                    LazyColumn(Modifier.fillMaxWidth()) {
+                        itemsIndexed(items = rows, key = { _, r -> r.oldSong.key }) { i, row ->
+                            val picked = row.candidates.getOrNull(row.pickIndex)
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = row.checked && picked != null,
+                                    enabled = picked != null && !applying,
+                                    onCheckedChange = { v -> rows[i] = row.copy(checked = v) },
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        if (picked != null) "${row.oldSong.name} → [${SongMatcher.sourceDisplayName(picked.source)}] ${picked.name}"
+                                        else "${row.oldSong.name}（未找到同款）",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    if (picked != null) {
+                                        Text(
+                                            "${picked.artist}（${row.pickIndex + 1}/${row.candidates.size}）",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (picked != null) {
+                                    TextButton(
+                                        onClick = { pm.playSong(picked) },
+                                        enabled = !applying,
+                                    ) { Text("试听") }
+                                    if (row.candidates.size > 1) {
+                                        TextButton(
+                                            onClick = {
+                                                rows[i] = row.copy(pickIndex = (row.pickIndex + 1) % row.candidates.size)
+                                            },
+                                            enabled = !applying,
+                                        ) { Text("换") }
+                                    }
+                                }
+                            }
+                            if (i < rows.lastIndex) HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !searching && !applying && selectedCount > 0,
+                onClick = {
+                    if (applying) return@TextButton
+                    applying = true
+                    scope.launch {
+                        try {
+                            val targets = rows.filter { it.checked && it.candidates.getOrNull(it.pickIndex) != null }
+                            val replacedKeys = HashSet<String>()
+                            var fail = 0
+                            for (r in targets) {
+                                val cand = r.candidates[r.pickIndex]
+                                val ok = try {
+                                    api.collectionReplace(r.oldSong, cand, fromRemoved = false).first
+                                } catch (e: Exception) {
+                                    if (e is CancellationException) throw e
+                                    false
+                                }
+                                if (ok) replacedKeys.add(r.oldSong.key) else fail++
+                            }
+                            pm.toast(
+                                "批量替换完成：成功 ${replacedKeys.size} 首" +
+                                    if (fail > 0) "，失败 $fail 首" else ""
+                            )
+                            onDone(replacedKeys)
+                        } finally {
+                            applying = false
+                        }
+                    }
+                },
+            ) {
+                Text(if (applying) "替换中…" else "确认替换 ($selectedCount)")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !applying) { Text("取消") }
+        },
     )
 }
 
 /**
  * 失效清除记录弹窗（对齐 Web 端 collections/removed.json UI）：
- * 支持查看、恢复到收藏、删除单条、一键清空；所有写操作共用 busy 守卫防止并发写覆盖。
+ * 支持查看、搜同款替换、恢复到收藏、删除单条、一键清空；所有写操作共用 busy 守卫防止并发写覆盖。
  */
 @Composable
 private fun RemovedRecordsDialog(
     container: AppContainer,
     onDismiss: () -> Unit,
     onRestored: () -> Unit,
+    onFindReplacement: (Song) -> Unit,
 ) {
     val api = container.api
     val pm = container.playerManager
@@ -396,7 +718,7 @@ private fun RemovedRecordsDialog(
     LaunchedEffect(Unit) { loadRecords() }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = {
             Row(
                 Modifier.fillMaxWidth(),
@@ -457,6 +779,10 @@ private fun RemovedRecordsDialog(
                                     }
                                 }
                                 TextButton(
+                                    onClick = { onFindReplacement(song) },
+                                    enabled = !busy,
+                                ) { Text("同款") }
+                                TextButton(
                                     onClick = {
                                         if (busy) return@TextButton
                                         busy = true
@@ -511,7 +837,7 @@ private fun RemovedRecordsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss, enabled = !busy) { Text("关闭") }
         },
     )
 
