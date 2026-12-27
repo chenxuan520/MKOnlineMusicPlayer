@@ -689,7 +689,9 @@ class ExtraSources
         if ($real === '') {
             return array('url' => '', 'size' => 0, 'br' => -1);
         }
-        $streamUrl = ($selfApiBase !== '' ? $selfApiBase : 'api.php') . '?types=bili_stream&id=' . rawurlencode($bvid);
+        // 统一返回相对路径，避免反向代理未透传端口（如 :5206）或 X-Forwarded-Proto 导致协议/端口错配；
+        // Web 端浏览器与 Android 端 Api.resolveRelativeServerUrl() 均会自动按当前入口地址补全。
+        $streamUrl = 'api.php?types=bili_stream&id=' . rawurlencode($bvid);
         return array('url' => $streamUrl, 'size' => 0, 'br' => 192);
     }
 
@@ -795,7 +797,15 @@ class ExtraSources
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
         curl_setopt($ch, CURLOPT_TIMEOUT, 0);
-        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) {
+        $headerMap = array(
+            'content-type' => 'Content-Type',
+            'content-length' => 'Content-Length',
+            'content-range' => 'Content-Range',
+            'accept-ranges' => 'Accept-Ranges',
+            'etag' => 'ETag',
+            'last-modified' => 'Last-Modified',
+        );
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) use ($headerMap) {
             $len = strlen($headerLine);
             $trimmed = trim($headerLine);
             if (preg_match('/^HTTP\/\S+\s+(\d{3})/i', $trimmed, $m)) {
@@ -806,8 +816,11 @@ class ExtraSources
             if ($colon !== false) {
                 $name = strtolower(trim(substr($trimmed, 0, $colon)));
                 $value = trim(substr($trimmed, $colon + 1));
-                if (in_array($name, array('content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified'), true)) {
-                    header($name . ': ' . $value, true);
+                if (isset($headerMap[$name])) {
+                    if ($name === 'content-type' && (stripos($value, 'octet-stream') !== false || $value === '')) {
+                        $value = 'audio/mp4';
+                    }
+                    header($headerMap[$name] . ': ' . $value, true);
                 }
             }
             return $len;
