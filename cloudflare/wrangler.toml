@@ -2,6 +2,11 @@ name = "mkonline-music-player"
 main = "src/index.ts"
 compatibility_date = "2026-12-25"
 
+# 自定义域名（Cloudflare 自动维护 DNS 与免费 HTTPS 证书）
+[[routes]]
+pattern = "music.011203.xyz"
+custom_domain = true
+
 # 静态前端托管（由 npm run sync-assets 自动从仓库根目录同步至 ./public，不含 PHP 文件）
 [assets]
 directory = "./public"
