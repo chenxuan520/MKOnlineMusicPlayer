@@ -283,6 +283,11 @@ fun SettingsScreen(container: AppContainer) {
             onCheckedChange = { v -> container.prefs.update { it.copy(filterVip = v) } },
         )
         SwitchRow(
+            label = "过滤 DJ / Live / 变速（聚合、推荐与搜同款）",
+            checked = settings.filterJunk,
+            onCheckedChange = { v -> container.prefs.update { it.copy(filterJunk = v) } },
+        )
+        SwitchRow(
             label = "评论页只看热门",
             checked = settings.hotCommentsOnly,
             onCheckedChange = { v -> container.prefs.update { it.copy(hotCommentsOnly = v) } },
@@ -304,7 +309,7 @@ fun SettingsScreen(container: AppContainer) {
         // 智能推荐
         SectionTitle("智能推荐")
         Text(
-            "推荐默认搜索源（自动过滤 DJ / Live / 变速 / 伴奏）",
+            "推荐默认搜索源（无合适结果时自动顺延备选源）",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

@@ -338,12 +338,14 @@ export class MusicEngine {
     keyword: string;
     perSource?: number;
     filterVip?: boolean;
+    filterJunk?: boolean;
     excludeSource?: string;
     targetName?: string;
     targetArtist?: string;
   }): Promise<SongSearchItem[]> {
     const perSource = Math.max(1, Math.min(5, options.perSource ?? 3));
     const filterVip = options.filterVip ?? true;
+    const filterJunk = options.filterJunk ?? true;
     const exclude = (options.excludeSource || '').trim();
     const scoreTargetName = (options.targetName || '').trim() || options.keyword;
     const scoreTargetArtist = options.targetArtist || '';
@@ -364,7 +366,7 @@ export class MusicEngine {
         }
         const scored = items.map((song, idx) => ({
           song,
-          score: scoreCandidate(song, scoreTargetName, scoreTargetArtist),
+          score: scoreCandidate(song, scoreTargetName, scoreTargetArtist, filterJunk),
           idx,
         }));
         scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));

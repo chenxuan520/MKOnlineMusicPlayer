@@ -275,6 +275,7 @@ export async function handleApiRequest(
       const limit = Math.max(1, Math.min(100, Number.parseInt(params.count || '20', 10) || 20));
       const pages = Math.max(1, Number.parseInt(params.pages || '1', 10) || 1);
       const filterVip = (params.filter_vip ?? 'true') === 'true';
+      const filterJunk = (params.filter_junk ?? 'true') !== 'false';
 
       if (source === 'all') {
         if (pages > 1 || !keyword) {
@@ -285,7 +286,7 @@ export async function handleApiRequest(
         const targetName = params.target_name || '';
         const targetArtist = params.target_artist || '';
         const aggKey = `mkplayer:cache:all_search:${md5Hex(
-          `${keyword}|${perSource}|${filterVip}|${excludeSource}|${targetName}|${targetArtist}`
+          `${keyword}|${perSource}|${filterVip}|${filterJunk}|${excludeSource}|${targetName}|${targetArtist}`
         )}`;
         if (config.cacheTtlSeconds > 0) {
           const cached = await storage.getJson<unknown[]>(aggKey);
@@ -297,6 +298,7 @@ export async function handleApiRequest(
           keyword,
           perSource,
           filterVip,
+          filterJunk,
           excludeSource,
           targetName,
           targetArtist,

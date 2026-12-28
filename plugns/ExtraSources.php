@@ -1169,7 +1169,7 @@ class ExtraSources
      * - DJ / Remix / Live / 现场 / 变速 / 伴奏 / 3D环绕 等强扣分（-100），除非搜索词本身带该词
      * - 翻唱 / cover 仅轻扣（-10），有原版优先原版，无原版时可正常采用
      */
-    public static function scoreCandidate($song, $targetName, $targetArtist = '')
+    public static function scoreCandidate($song, $targetName, $targetArtist = '', $filterJunk = true)
     {
         $rawName = isset($song['name']) ? (string)$song['name'] : '';
         $rawAlbum = isset($song['album']) ? (string)$song['album'] : '';
@@ -1183,52 +1183,54 @@ class ExtraSources
 
         $score = 0;
 
-        // 强惩罚词分组：搜索词命中某组（如主动搜 DJ）时，不惩罚该组内同族词
-        $heavyGroups = array(
-            array('dj', '慢摇', '串烧', '电音版', '蹦迪', 'remix', 'mashup', '土嗨', '广场舞', '舞曲'),
-            array('live', '现场', '演唱会', '音乐节', '巡演', 'liveshow', '打歌'),
-            array('变速', '加速', '降速', '减速', '升调', '降调', '0.8x', '0.85x', '0.9x', '1.1x', '1.2x', '1.25x', '1.5x', 'speed up', 'sped up', 'slowed', 'nightcore'),
-            array('伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版'),
-        );
-        $hasKw = function ($text, $kw) {
-            if ($kw === 'dj' || $kw === 'live') {
-                return (bool)preg_match('/(?<![a-z])' . preg_quote($kw, '/') . '(?![a-z])/i', $text);
-            }
-            return ExtraSources::strContains($text, $kw);
-        };
-        foreach ($heavyGroups as $group) {
-            $queryHasGroup = false;
-            foreach ($group as $kw) {
-                if ($hasKw($queryLower, $kw)) {
-                    $queryHasGroup = true;
+        if ($filterJunk) {
+            // 强惩罚词分组：搜索词命中某组（如主动搜 DJ）时，不惩罚该组内同族词
+            $heavyGroups = array(
+                array('dj', '慢摇', '串烧', '电音版', '蹦迪', 'remix', 'mashup', '土嗨', '广场舞', '舞曲'),
+                array('live', '现场', '演唱会', '音乐节', '巡演', 'liveshow', '打歌'),
+                array('变速', '加速', '降速', '减速', '升调', '降调', '0.8x', '0.85x', '0.9x', '1.1x', '1.2x', '1.25x', '1.5x', 'speed up', 'sped up', 'slowed', 'nightcore'),
+                array('伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版'),
+            );
+            $hasKw = function ($text, $kw) {
+                if ($kw === 'dj' || $kw === 'live') {
+                    return (bool)preg_match('/(?<![a-z])' . preg_quote($kw, '/') . '(?![a-z])/i', $text);
+                }
+                return ExtraSources::strContains($text, $kw);
+            };
+            foreach ($heavyGroups as $group) {
+                $queryHasGroup = false;
+                foreach ($group as $kw) {
+                    if ($hasKw($queryLower, $kw)) {
+                        $queryHasGroup = true;
+                        break;
+                    }
+                }
+                if ($queryHasGroup) {
+                    continue;
+                }
+                $hit = false;
+                foreach ($group as $kw) {
+                    if ($hasKw($haystack, $kw)) {
+                        $hit = true;
+                        break;
+                    }
+                }
+                if ($hit) {
+                    $score -= 100;
                     break;
                 }
             }
-            if ($queryHasGroup) {
-                continue;
-            }
-            $hit = false;
-            foreach ($group as $kw) {
-                if ($hasKw($haystack, $kw)) {
-                    $hit = true;
-                    break;
-                }
-            }
-            if ($hit) {
-                $score -= 100;
-                break;
-            }
-        }
 
-        // 轻惩罚词：翻唱（不阻断，仅在有原唱时排原唱后）
-        $mildKeywords = array('翻唱', 'cover', '原唱');
-        foreach ($mildKeywords as $kw) {
-            if (self::strContains($queryLower, $kw)) {
-                continue;
-            }
-            if (self::strContains($haystack, $kw)) {
-                $score -= 10;
-                break;
+            // 轻惩罚词：翻唱（不阻断，仅在有原唱时排原唱后）
+            $mildKeywords = array('翻唱', 'cover', '原唱');
+            foreach ($mildKeywords as $kw) {
+                if (self::strContains($queryLower, $kw)) {
+                    continue;
+                }
+                if (self::strContains($haystack, $kw)) {
+                    $score -= 10;
+                    break;
+                }
             }
         }
 
@@ -1260,7 +1262,7 @@ class ExtraSources
     /**
      * 聚合搜索：多音源各取前 $perSource 首（每源内部先经反 DJ/Live/变速打分排序），再按轮询交错合并。
      */
-    public function aggregateSearch($keyword, $perSource = 3, $filterVip = true, $excludeSource = '', $neteaseCookie = '', $targetName = '', $targetArtist = '')
+    public function aggregateSearch($keyword, $perSource = 3, $filterVip = true, $excludeSource = '', $neteaseCookie = '', $targetName = '', $targetArtist = '', $filterJunk = true)
     {
         $perSource = max(1, min(5, (int)$perSource));
         $exclude = trim((string)$excludeSource);
@@ -1320,7 +1322,7 @@ class ExtraSources
             foreach ($items as $idx => $song) {
                 $scored[] = array(
                     'song' => $song,
-                    'score' => self::scoreCandidate($song, $scoreTargetName, $scoreTargetArtist),
+                    'score' => self::scoreCandidate($song, $scoreTargetName, $scoreTargetArtist, $filterJunk),
                     'idx' => $idx,
                 );
             }

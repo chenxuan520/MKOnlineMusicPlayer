@@ -39,7 +39,8 @@ export function normalizeMatchText(text: string): string {
 export function scoreCandidate(
   song: Pick<SongSearchItem, 'name' | 'artist' | 'album'>,
   targetName: string,
-  targetArtist = ''
+  targetArtist = '',
+  filterJunk = true
 ): number {
   const rawName = song.name || '';
   const rawAlbum = song.album || '';
@@ -50,21 +51,23 @@ export function scoreCandidate(
 
   let score = 0;
 
-  for (const group of HEAVY_GROUPS) {
-    if (group.some((kw) => hasKeyword(queryLower, kw))) {
-      continue;
+  if (filterJunk) {
+    for (const group of HEAVY_GROUPS) {
+      if (group.some((kw) => hasKeyword(queryLower, kw))) {
+        continue;
+      }
+      if (group.some((kw) => hasKeyword(haystack, kw))) {
+        score -= 100;
+        break;
+      }
     }
-    if (group.some((kw) => hasKeyword(haystack, kw))) {
-      score -= 100;
-      break;
-    }
-  }
 
-  for (const kw of MILD_KEYWORDS) {
-    if (queryLower.includes(kw)) continue;
-    if (haystack.includes(kw)) {
-      score -= 10;
-      break;
+    for (const kw of MILD_KEYWORDS) {
+      if (queryLower.includes(kw)) continue;
+      if (haystack.includes(kw)) {
+        score -= 10;
+        break;
+      }
     }
   }
 

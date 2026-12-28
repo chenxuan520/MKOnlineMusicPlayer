@@ -25,51 +25,54 @@ function mkNormalizeMatchText(str) {
     return String(str || '').toLowerCase().replace(/[\s\-_()（）【】\[\]《》'",，.。!！?？·~～|｜\/\\]+/g, '');
 }
 
-// 候选歌曲原版优先打分（强过滤 DJ / Live / 变速 / 伴奏；翻唱仅轻扣 -10）
-function scoreSongCandidate(song, targetName, targetArtist) {
+// 候选歌曲原版优先打分（开启 filterJunk 时强过滤 DJ / Live / 变速 / 伴奏，翻唱仅轻扣 -10）
+function scoreSongCandidate(song, targetName, targetArtist, filterJunk) {
     var name = String(song && song.name || '');
     var album = String(song && song.album || '');
     var artist = $.isArray(song && song.artist) ? song.artist.join('/') : String(song && song.artist || '');
     var haystack = (name + ' ' + album + ' ' + artist).toLowerCase();
     var queryLower = (String(targetName || '') + ' ' + String(targetArtist || '')).toLowerCase();
+    var useJunkFilter = (filterJunk !== undefined) ? !!filterJunk : (mkPlayer.filterJunk !== false);
 
     var score = 0;
-    var heavyGroups = [
-        ['dj', '慢摇', '串烧', '电音版', '蹦迪', 'remix', 'mashup', '土嗨', '广场舞', '舞曲'],
-        ['live', '现场', '演唱会', '音乐节', '巡演', 'liveshow', '打歌'],
-        ['变速', '加速', '降速', '减速', '升调', '降调', '0.8x', '0.85x', '0.9x', '1.1x', '1.2x', '1.25x', '1.5x', 'speed up', 'sped up', 'slowed', 'nightcore'],
-        ['伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版']
-    ];
-    function hasKw(text, kw) {
-        if (kw === 'dj' || kw === 'live') {
-            return new RegExp('(?:^|[^a-z])' + kw + '(?:$|[^a-z])', 'i').test(text);
+    if (useJunkFilter) {
+        var heavyGroups = [
+            ['dj', '慢摇', '串烧', '电音版', '蹦迪', 'remix', 'mashup', '土嗨', '广场舞', '舞曲'],
+            ['live', '现场', '演唱会', '音乐节', '巡演', 'liveshow', '打歌'],
+            ['变速', '加速', '降速', '减速', '升调', '降调', '0.8x', '0.85x', '0.9x', '1.1x', '1.2x', '1.25x', '1.5x', 'speed up', 'sped up', 'slowed', 'nightcore'],
+            ['伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版']
+        ];
+        function hasKw(text, kw) {
+            if (kw === 'dj' || kw === 'live') {
+                return new RegExp('(?:^|[^a-z])' + kw + '(?:$|[^a-z])', 'i').test(text);
+            }
+            return text.indexOf(kw) !== -1;
         }
-        return text.indexOf(kw) !== -1;
-    }
-    for (var g = 0; g < heavyGroups.length; g++) {
-        var grp = heavyGroups[g];
-        var queryHas = false;
-        for (var k = 0; k < grp.length; k++) {
-            if (hasKw(queryLower, grp[k])) { queryHas = true; break; }
+        for (var g = 0; g < heavyGroups.length; g++) {
+            var grp = heavyGroups[g];
+            var queryHas = false;
+            for (var k = 0; k < grp.length; k++) {
+                if (hasKw(queryLower, grp[k])) { queryHas = true; break; }
+            }
+            if (queryHas) continue;
+            var hit = false;
+            for (var m = 0; m < grp.length; m++) {
+                if (hasKw(haystack, grp[m])) { hit = true; break; }
+            }
+            if (hit) {
+                score -= 100;
+                break;
+            }
         }
-        if (queryHas) continue;
-        var hit = false;
-        for (var m = 0; m < grp.length; m++) {
-            if (hasKw(haystack, grp[m])) { hit = true; break; }
-        }
-        if (hit) {
-            score -= 100;
-            break;
-        }
-    }
 
-    var mildKeywords = ['翻唱', 'cover', '原唱'];
-    for (var j = 0; j < mildKeywords.length; j++) {
-        var mkw = mildKeywords[j];
-        if (queryLower.indexOf(mkw) !== -1) continue;
-        if (haystack.indexOf(mkw) !== -1) {
-            score -= 10;
-            break;
+        var mildKeywords = ['翻唱', 'cover', '原唱'];
+        for (var j = 0; j < mildKeywords.length; j++) {
+            var mkw = mildKeywords[j];
+            if (queryLower.indexOf(mkw) !== -1) continue;
+            if (haystack.indexOf(mkw) !== -1) {
+                score -= 10;
+                break;
+            }
         }
     }
 
@@ -143,7 +146,7 @@ function ajaxSearch() {
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=search&count=" + mkPlayer.loadcount + "&source=" + encodeURIComponent(rem.source) + "&pages=" + rem.loadPage + "&name=" + encodeURIComponent(rem.wd) + "&filter_vip=" + mkPlayer.filterVip,
+        data: "types=search&count=" + mkPlayer.loadcount + "&source=" + encodeURIComponent(rem.source) + "&pages=" + rem.loadPage + "&name=" + encodeURIComponent(rem.wd) + "&filter_vip=" + mkPlayer.filterVip + "&filter_junk=" + (mkPlayer.filterJunk !== false),
         dataType: mkPlayer.dataType,
         complete: function(XMLHttpRequest, textStatus) {
             if(tmpLoading) layer.close(tmpLoading);    // 关闭加载中动画
@@ -979,7 +982,7 @@ function searchBestSongAcrossSources(name, artist, sourceChain, rateLimitedSourc
             success: function(jsonData) {
                 var picked = pickBestRecommendSong(jsonData, name, artist);
                 if (picked) {
-                    if (picked.score >= 0) {
+                    if (picked.score >= 0 || mkPlayer.filterJunk === false) {
                         callback(buildSongFromSearchItem(picked.song));
                         return;
                     }

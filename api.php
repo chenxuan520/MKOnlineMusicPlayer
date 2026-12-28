@@ -265,6 +265,7 @@ switch($types)   // 根据请求的 Api，执行相应操作
         $limit = max(1, min(100, (int)getParam('count', 20)));  // 每页显示数量
         $pages = max(1, (int)getParam('pages', 1));  // 页码
         $filter_vip = getParam('filter_vip', 'true'); // 是否过滤 VIP 歌曲，默认过滤
+        $filter_junk = getParam('filter_junk', 'true') !== 'false'; // 是否降权过滤 DJ / Live / 变速 / 伴奏，默认开启
 
         if ($source === 'all') {
             if ($pages > 1 || $s === '') {
@@ -278,20 +279,20 @@ switch($types)   // 根据请求的 Api，执行相应操作
             $perSource = max(1, min(5, (int)getParam('per_source', 3)));
             $targetName = getParam('target_name');
             $targetArtist = getParam('target_artist');
-            $aggCacheKey = md5($s . '|' . $perSource . '|' . $filter_vip . '|' . $excludeSource . '|' . $targetName . '|' . $targetArtist);
+            $aggCacheKey = md5($s . '|' . $perSource . '|' . $filter_vip . '|' . ($filter_junk ? '1' : '0') . '|' . $excludeSource . '|' . $targetName . '|' . $targetArtist);
             if (defined('CACHE_PATH')) {
                 $cache = CACHE_PATH . 'all_search_' . $aggCacheKey . '.json';
                 if (file_exists($cache)) {
                     $data = file_get_contents($cache);
                 } else {
-                    $data = $EXTRA->aggregateSearch($s, $perSource, $filter_vip === 'true', $excludeSource, $netease_cookie, $targetName, $targetArtist);
+                    $data = $EXTRA->aggregateSearch($s, $perSource, $filter_vip === 'true', $excludeSource, $netease_cookie, $targetName, $targetArtist, $filter_junk);
                     $decodedAgg = json_decode($data, true);
                     if (is_array($decodedAgg) && count($decodedAgg) > 0) {
                         file_put_contents($cache, $data);
                     }
                 }
             } else {
-                $data = $EXTRA->aggregateSearch($s, $perSource, $filter_vip === 'true', $excludeSource, $netease_cookie, $targetName, $targetArtist);
+                $data = $EXTRA->aggregateSearch($s, $perSource, $filter_vip === 'true', $excludeSource, $netease_cookie, $targetName, $targetArtist, $filter_junk);
             }
             echojson($data);
             break;

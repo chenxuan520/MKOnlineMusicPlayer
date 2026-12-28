@@ -503,27 +503,29 @@ function hasKeyword(text, kw) {
 function normalizeMatchText(text) {
   return (text || "").trim().toLowerCase().replace(/[\s\-_()（）【】[\]《》'",，.。!！?？·~～|｜/\\]+/g, "");
 }
-function scoreCandidate(song, targetName, targetArtist = "") {
+function scoreCandidate(song, targetName, targetArtist = "", filterJunk = true) {
   const rawName = song.name || "";
   const rawAlbum = song.album || "";
   const rawArtist = Array.isArray(song.artist) ? song.artist.join("/") : String(song.artist || "");
   const haystack = `${rawName} ${rawAlbum} ${rawArtist}`.toLowerCase();
   const queryLower = `${targetName || ""} ${targetArtist || ""}`.toLowerCase();
   let score = 0;
-  for (const group of HEAVY_GROUPS) {
-    if (group.some((kw) => hasKeyword(queryLower, kw))) {
-      continue;
+  if (filterJunk) {
+    for (const group of HEAVY_GROUPS) {
+      if (group.some((kw) => hasKeyword(queryLower, kw))) {
+        continue;
+      }
+      if (group.some((kw) => hasKeyword(haystack, kw))) {
+        score -= 100;
+        break;
+      }
     }
-    if (group.some((kw) => hasKeyword(haystack, kw))) {
-      score -= 100;
-      break;
-    }
-  }
-  for (const kw of MILD_KEYWORDS) {
-    if (queryLower.includes(kw)) continue;
-    if (haystack.includes(kw)) {
-      score -= 10;
-      break;
+    for (const kw of MILD_KEYWORDS) {
+      if (queryLower.includes(kw)) continue;
+      if (haystack.includes(kw)) {
+        score -= 10;
+        break;
+      }
     }
   }
   const normTarget = normalizeMatchText(targetName);
@@ -813,6 +815,7 @@ var MusicEngine = class {
   async aggregateSearch(options) {
     const perSource = Math.max(1, Math.min(5, options.perSource ?? 3));
     const filterVip = options.filterVip ?? true;
+    const filterJunk = options.filterJunk ?? true;
     const exclude = (options.excludeSource || "").trim();
     const scoreTargetName = (options.targetName || "").trim() || options.keyword;
     const scoreTargetArtist = options.targetArtist || "";
@@ -830,7 +833,7 @@ var MusicEngine = class {
         }
         const scored = items.map((song, idx) => ({
           song,
-          score: scoreCandidate(song, scoreTargetName, scoreTargetArtist),
+          score: scoreCandidate(song, scoreTargetName, scoreTargetArtist, filterJunk),
           idx
         }));
         scored.sort((a, b) => b.score !== a.score ? b.score - a.score : a.idx - b.idx);
@@ -2245,6 +2248,7 @@ async function handleApiRequest(request, options) {
       const limit = Math.max(1, Math.min(100, Number.parseInt(params.count || "20", 10) || 20));
       const pages = Math.max(1, Number.parseInt(params.pages || "1", 10) || 1);
       const filterVip = (params.filter_vip ?? "true") === "true";
+      const filterJunk = (params.filter_junk ?? "true") !== "false";
       if (source === "all") {
         if (pages > 1 || !keyword) {
           return jsonResp([]);
@@ -2254,7 +2258,7 @@ async function handleApiRequest(request, options) {
         const targetName = params.target_name || "";
         const targetArtist = params.target_artist || "";
         const aggKey = `mkplayer:cache:all_search:${md5Hex(
-          `${keyword}|${perSource}|${filterVip}|${excludeSource}|${targetName}|${targetArtist}`
+          `${keyword}|${perSource}|${filterVip}|${filterJunk}|${excludeSource}|${targetName}|${targetArtist}`
         )}`;
         if (config.cacheTtlSeconds > 0) {
           const cached = await storage.getJson(aggKey);
@@ -2266,6 +2270,7 @@ async function handleApiRequest(request, options) {
           keyword,
           perSource,
           filterVip,
+          filterJunk,
           excludeSource,
           targetName,
           targetArtist

@@ -134,6 +134,7 @@ fun RecommendScreen(
                         preferredSource = settings.recommendSource,
                         filterVip = settings.filterVip,
                         rateLimited = rateLimited,
+                        filterJunk = settings.filterJunk,
                     )
                     if (matched != null) {
                         val key = matched.name.trim().lowercase()

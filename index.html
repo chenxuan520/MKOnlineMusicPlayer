@@ -158,10 +158,10 @@
 <script src="plugns/layui/layui.js"></script>
 
 <!-- 播放器主体功能模块 -->
-<script src="js/player.js?v=20261227c"></script>
+<script src="js/player.js?v=20261228b"></script>
 
 <!-- 播放器数据加载模块 -->
-<script src="js/ajax.js?v=20261227c"></script>
+<script src="js/ajax.js?v=20261228b"></script>
 
 <!-- 播放器歌词解析模块 -->
 <script src="js/lyric.js"></script>
@@ -170,7 +170,7 @@
 <script src="js/musicList.js"></script>
 
 <!-- 封装函数及ui交互模块 -->
-<script src="js/functions.js?v=20261227c"></script>
+<script src="js/functions.js?v=20261228b"></script>
 
 <!-- 滚动条美化插件 -->
 <script src="js/jquery.mCustomScrollbar.concat.min.js"></script>
@@ -263,7 +263,7 @@
             </div>
 
             <fieldset class="layui-elem-field layui-field-title" style="margin-top: 20px;">
-                <legend style="font-size: 14px;">VIP歌曲设置</legend>
+                <legend style="font-size: 14px;">过滤与播放设置</legend>
             </fieldset>
             <div class="layui-form-item">
                 <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -272,6 +272,15 @@
                         <input type="checkbox" name="filter-vip" lay-skin="switch" lay-text="ON|OFF">
                     </div>
                 </div>
+            </div>
+            <div class="layui-form-item">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <label class="layui-form-label" style="float: none; padding: 9px 0; text-align: left; width: auto;">过滤 DJ / Live / 变速版本</label>
+                    <div class="layui-input-block" style="margin-left: 0; min-height: auto;">
+                        <input type="checkbox" name="filter-junk" lay-skin="switch" lay-text="ON|OFF">
+                    </div>
+                </div>
+                <div class="layui-form-mid layui-word-aux" style="float: none; font-size: 12px; padding-top: 2px;">开启后在聚合搜索、智能推荐与搜同款时自动降权 DJ / Live / 变速 / 伴奏</div>
             </div>
             <div class="layui-form-item">
                 <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -335,7 +344,7 @@
                         <option value="kuwo">酷我</option>
                         <option value="tencent">QQ音乐</option>
                     </select>
-                    <div class="layui-form-mid layui-word-aux" style="float: none; font-size: 12px;">自动过滤 DJ / Live / 变速 / 伴奏版本，当前源无原版时自动顺延下一音源</div>
+                    <div class="layui-form-mid layui-word-aux" style="float: none; font-size: 12px;">当前源无合适版本时自动顺延下一音源（DJ / Live / 变速过滤可在上方开关）</div>
                 </div>
             </div>
 

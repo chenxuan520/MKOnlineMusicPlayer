@@ -129,6 +129,11 @@ test('matcher: anti-DJ/Live/Speedup heavy penalty, mild cover penalty, query exe
   // 主动搜 DJ 时豁免同族词（慢摇）惩罚
   const sDjQuery = matcherMod.scoreCandidate(dj, '晴天 DJ', '');
   assert.ok(sDjQuery >= 0, `expected non-negative score when querying DJ, got ${sDjQuery}`);
+
+  // 关闭过滤开关（filterJunk=false）时不降权 Live / DJ / 变速
+  const sLiveNoFilter = matcherMod.scoreCandidate(live, '晴天', '周杰伦', false);
+  const sDjNoFilter = matcherMod.scoreCandidate(dj, '晴天', '周杰伦', false);
+  assert.ok(sLiveNoFilter > 0 && sDjNoFilter > 0, `expected positive score when filterJunk=false, got live=${sLiveNoFilter} dj=${sDjNoFilter}`);
 });
 
 test('helpers: kuwo single-quote JSON, SSRF guard, Bilibili host whitelist', () => {

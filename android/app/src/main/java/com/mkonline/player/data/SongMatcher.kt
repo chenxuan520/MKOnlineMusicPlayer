@@ -52,24 +52,31 @@ object SongMatcher {
     fun normalize(text: String): String =
         NORM_REGEX.replace(text.trim().lowercase(Locale.US), "")
 
-    fun scoreCandidate(song: Song, targetName: String, targetArtist: String = ""): Int {
+    fun scoreCandidate(
+        song: Song,
+        targetName: String,
+        targetArtist: String = "",
+        filterJunk: Boolean = true,
+    ): Int {
         val haystack = "${song.name} ${song.album} ${song.artist}".lowercase(Locale.US)
         val queryLower = "$targetName $targetArtist".lowercase(Locale.US)
         var score = 0
 
-        for (group in HEAVY_GROUPS) {
-            if (group.any { containsKeyword(queryLower, it) }) continue
-            if (group.any { containsKeyword(haystack, it) }) {
-                score -= 100
-                break
+        if (filterJunk) {
+            for (group in HEAVY_GROUPS) {
+                if (group.any { containsKeyword(queryLower, it) }) continue
+                if (group.any { containsKeyword(haystack, it) }) {
+                    score -= 100
+                    break
+                }
             }
-        }
 
-        for (kw in MILD_KEYWORDS) {
-            if (queryLower.contains(kw)) continue
-            if (haystack.contains(kw)) {
-                score -= 10
-                break
+            for (kw in MILD_KEYWORDS) {
+                if (queryLower.contains(kw)) continue
+                if (haystack.contains(kw)) {
+                    score -= 10
+                    break
+                }
             }
         }
 
@@ -106,12 +113,13 @@ object SongMatcher {
         songs: List<Song>,
         targetName: String,
         targetArtist: String = "",
+        filterJunk: Boolean = true,
     ): Pair<Song, Int>? {
         var best: Song? = null
         var bestScore = Int.MIN_VALUE
         for (s in songs) {
             if (s.id.isEmpty()) continue
-            val sc = scoreCandidate(s, targetName, targetArtist)
+            val sc = scoreCandidate(s, targetName, targetArtist, filterJunk)
             if (sc > bestScore) {
                 bestScore = sc
                 best = s
@@ -124,9 +132,10 @@ object SongMatcher {
         songs: List<Song>,
         targetName: String,
         targetArtist: String = "",
+        filterJunk: Boolean = true,
     ): List<Song> = songs.withIndex()
         .sortedWith(
-            compareByDescending<IndexedValue<Song>> { scoreCandidate(it.value, targetName, targetArtist) }
+            compareByDescending<IndexedValue<Song>> { scoreCandidate(it.value, targetName, targetArtist, filterJunk) }
                 .thenBy { it.index }
         )
         .map { it.value }

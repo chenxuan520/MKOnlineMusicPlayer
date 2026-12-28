@@ -23,6 +23,7 @@ var mkPlayer = {
     debug: false,   // 是否开启调试模式(true/false)
     tempPath: "temp/", // 临时文件目录
     filterVip: true, // 默认开启 VIP 过滤
+    filterJunk: true, // 默认开启 DJ / Live / 变速 / 伴奏 降权过滤
     skipVip: true, // 默认开启自动跳过 VIP 歌曲 (短歌曲)
     autoLoad: false, // 默认关闭自动加载列表
     loadAllSheets: false, // 默认关闭：仅加载前6张列表（除系统/推荐外）
@@ -43,6 +44,12 @@ $(function() {
     var storedFilterVip = playerReaddata('filterVip');
     if (storedFilterVip !== null && storedFilterVip !== undefined) {
         mkPlayer.filterVip = storedFilterVip;
+    }
+
+    // 读取本地存储的 DJ / Live / 变速 过滤设置
+    var storedFilterJunk = playerReaddata('filterJunk');
+    if (storedFilterJunk !== null && storedFilterJunk !== undefined) {
+        mkPlayer.filterJunk = storedFilterJunk;
     }
     
     // 读取本地存储的 自动跳过 VIP 歌曲设置

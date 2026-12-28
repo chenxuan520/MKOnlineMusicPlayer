@@ -875,6 +875,11 @@ function settingsBox() {
             } else {
                 $(layero).find("input[name='filter-vip']").prop("checked", false);
             }
+            if (mkPlayer.filterJunk !== false) {
+                $(layero).find("input[name='filter-junk']").prop("checked", true);
+            } else {
+                $(layero).find("input[name='filter-junk']").prop("checked", false);
+            }
             if (mkPlayer.skipVip) {
                 $(layero).find("input[name='skip-vip']").prop("checked", true);
             } else {
@@ -983,6 +988,7 @@ function settingsBox() {
                 var isLoadAllSheets = $(layero).find("input[name='load-all-sheets']").prop("checked");
                 var isHotCommentsOnly = $(layero).find("input[name='hot-comments-only']").prop("checked");
                 var isFilterVip = $(layero).find("input[name='filter-vip']").prop("checked");
+                var isFilterJunk = $(layero).find("input[name='filter-junk']").prop("checked");
                 var isSkipVip = $(layero).find("input[name='skip-vip']").prop("checked");
                 
                 // 获取推荐服务设置
@@ -1016,6 +1022,7 @@ function settingsBox() {
                 mkPlayer.loadAllSheets = isLoadAllSheets;
                 mkPlayer.hotCommentsOnly = isHotCommentsOnly;
                 mkPlayer.filterVip = isFilterVip;
+                mkPlayer.filterJunk = isFilterJunk;
                 mkPlayer.skipVip = isSkipVip;
                 mkPlayer.recommendDomain = recommendDomain;
                 mkPlayer.recommendToken = recommendToken;
@@ -1033,6 +1040,7 @@ function settingsBox() {
                 playerSavedata('loadAllSheets', mkPlayer.loadAllSheets);
                 playerSavedata('hotCommentsOnly', mkPlayer.hotCommentsOnly);
                 playerSavedata('filterVip', mkPlayer.filterVip);
+                playerSavedata('filterJunk', mkPlayer.filterJunk);
                 playerSavedata('skipVip', mkPlayer.skipVip);
                 playerSavedata('recommendDomain', mkPlayer.recommendDomain);
                 playerSavedata('recommendToken', mkPlayer.recommendToken);
@@ -3404,7 +3412,8 @@ function openFindReplacementModal(oldSong, fromRemoved, replaceMode) {
                       "&name=" + encodeURIComponent(query) +
                       "&target_name=" + encodeURIComponent(oldSong.name || '') +
                       "&target_artist=" + encodeURIComponent(artist) +
-                      "&filter_vip=" + mkPlayer.filterVip,
+                      "&filter_vip=" + mkPlayer.filterVip +
+                      "&filter_junk=" + (mkPlayer.filterJunk !== false),
                 dataType: mkPlayer.dataType,
                 success: function(arr) {
                     if (rem._replaceModal !== state) return;
@@ -3426,7 +3435,7 @@ function openFindReplacementModal(oldSong, fromRemoved, replaceMode) {
                         $body.html('<div class="removed-empty">未搜到其他音源的同款版本</div>');
                         return;
                     }
-                    $('#replace-tips').text('共找到 ' + songs.length + ' 条跨源候选（已过滤 DJ/Live/变速优先排序）');
+                    $('#replace-tips').text('共找到 ' + songs.length + ' 条跨源候选' + (mkPlayer.filterJunk !== false ? '（已过滤 DJ/Live/变速优先排序）' : '（按匹配度排序）'));
                     var actionLabel = fromRemoved ? '替换并收藏' : (replaceMode ? '原位替换' : '收藏此版');
                     var html = '';
                     for (var j = 0; j < songs.length; j++) {

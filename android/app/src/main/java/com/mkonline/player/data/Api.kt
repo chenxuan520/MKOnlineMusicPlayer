@@ -182,7 +182,7 @@ class Api(private val prefs: Prefs) {
 
     suspend fun search(
         keyword: String, source: String, page: Int = 1,
-        count: Int = 20, filterVip: Boolean = true,
+        count: Int = 20, filterVip: Boolean = true, filterJunk: Boolean = true,
     ): List<Song> = withContext(Dispatchers.IO) {
         if (source == "all") {
             if (page > 1) return@withContext emptyList()
@@ -190,17 +190,19 @@ class Api(private val prefs: Prefs) {
                 keyword = keyword,
                 perSource = 3,
                 filterVip = filterVip,
+                filterJunk = filterJunk,
                 excludeSource = "",
             )
         }
         searchBlocking(keyword, source, page, count, filterVip)
     }
 
-    /** 跨其他音源搜索同款替代（排除歌曲原失效源，按反 DJ/Live/变速排序）。 */
+    /** 跨其他音源搜索同款替代（排除歌曲原失效源，可按设置过滤 DJ/Live/变速排序）。 */
     suspend fun searchAlternatives(
         song: Song,
         perSource: Int = 3,
         filterVip: Boolean = true,
+        filterJunk: Boolean = true,
     ): List<Song> = withContext(Dispatchers.IO) {
         val query = "${song.name} ${song.artist}".trim()
         if (query.isEmpty()) return@withContext emptyList()
@@ -208,6 +210,7 @@ class Api(private val prefs: Prefs) {
             keyword = query,
             perSource = perSource,
             filterVip = filterVip,
+            filterJunk = filterJunk,
             excludeSource = song.source,
             targetName = song.name,
             targetArtist = song.artist,
@@ -218,6 +221,7 @@ class Api(private val prefs: Prefs) {
         keyword: String,
         perSource: Int,
         filterVip: Boolean,
+        filterJunk: Boolean,
         excludeSource: String,
         targetName: String = keyword,
         targetArtist: String = "",
@@ -230,6 +234,7 @@ class Api(private val prefs: Prefs) {
                 put("pages", "1")
                 put("per_source", perSource.toString())
                 put("filter_vip", filterVip.toString())
+                put("filter_junk", filterJunk.toString())
                 if (excludeSource.isNotEmpty()) put("exclude_source", excludeSource)
                 if (targetName.isNotBlank()) put("target_name", targetName)
                 if (targetArtist.isNotBlank()) put("target_artist", targetArtist)
@@ -238,10 +243,10 @@ class Api(private val prefs: Prefs) {
             val list = runCatching { org.json.JSONArray(body) }
                 .getOrElse { throw ApiException("聚合搜索结果格式错误") }
                 .songList(Song::fromSearchJson)
-            return if (targetArtist.isNotEmpty()) SongMatcher.rankCandidates(list, targetName, targetArtist) else list
+            return if (targetArtist.isNotEmpty()) SongMatcher.rankCandidates(list, targetName, targetArtist, filterJunk) else list
         }
 
-        // 直连模式：协程并发搜多路音源，各源内部反 DJ/Live/变速打分后轮询交错合并
+        // 直连模式：协程并发搜多路音源，各源内部按设置打分后轮询交错合并
         val sources = buildList {
             add("joox")
             add("netease")
@@ -257,7 +262,7 @@ class Api(private val prefs: Prefs) {
                     val raw = runCatching {
                         direct.search(keyword, src, page = 1, count = 8, filterVip = filterVip)
                     }.getOrDefault(emptyList())
-                    SongMatcher.rankCandidates(raw, targetName, targetArtist).take(perSource)
+                    SongMatcher.rankCandidates(raw, targetName, targetArtist, filterJunk).take(perSource)
                 }
             }.awaitAll().filter { it.isNotEmpty() }
         }
@@ -275,7 +280,7 @@ class Api(private val prefs: Prefs) {
 
     /**
      * 智能推荐专用跨源择优匹配：
-     * 按配置的首选源优先搜索，用 [SongMatcher] 过滤 DJ / Live / 变速 / 伴奏版本；
+     * 按配置的首选源优先搜索，开启 [filterJunk] 时用 [SongMatcher] 过滤 DJ / Live / 变速 / 伴奏版本；
      * 若当前源无结果、429 限流或仅有低质变体，自动顺延下一个备选源。
      */
     suspend fun searchBestForRecommend(
@@ -284,6 +289,7 @@ class Api(private val prefs: Prefs) {
         preferredSource: String,
         filterVip: Boolean,
         rateLimited: MutableSet<String>,
+        filterJunk: Boolean = true,
     ): Song? = withContext(Dispatchers.IO) {
         val query = "$name $artist".trim()
         if (query.isEmpty()) return@withContext null
@@ -310,8 +316,8 @@ class Api(private val prefs: Prefs) {
             } catch (_: Exception) {
                 emptyList()
             }
-            val picked = SongMatcher.pickBestCandidate(list, name, artist) ?: continue
-            if (!SongMatcher.isLowQualityVariant(picked.second)) {
+            val picked = SongMatcher.pickBestCandidate(list, name, artist, filterJunk) ?: continue
+            if (!filterJunk || !SongMatcher.isLowQualityVariant(picked.second)) {
                 return@withContext picked.first
             }
             if (backup == null || picked.second > backup.second) {

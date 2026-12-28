@@ -37,6 +37,7 @@ data class Settings(
     val gdApiUrl: String = "",
     val autoFallbackSource: Boolean = true,
     val filterVip: Boolean = true,
+    val filterJunk: Boolean = true,
     val hotCommentsOnly: Boolean = false,
     val recommendDomain: String = "",
     val recommendToken: String = "",
@@ -66,6 +67,7 @@ class Prefs(context: Context) {
         gdApiUrl = sp.getString("gdApiUrl", "") ?: "",
         autoFallbackSource = sp.getBoolean("autoFallbackSource", true),
         filterVip = sp.getBoolean("filterVip", true),
+        filterJunk = sp.getBoolean("filterJunk", true),
         hotCommentsOnly = sp.getBoolean("hotCommentsOnly", false),
         recommendDomain = sp.getString("recommendDomain", "") ?: "",
         recommendToken = sp.getString("recommendToken", "") ?: "",
@@ -85,6 +87,7 @@ class Prefs(context: Context) {
             .putString("gdApiUrl", s.gdApiUrl)
             .putBoolean("autoFallbackSource", s.autoFallbackSource)
             .putBoolean("filterVip", s.filterVip)
+            .putBoolean("filterJunk", s.filterJunk)
             .putBoolean("hotCommentsOnly", s.hotCommentsOnly)
             .putString("recommendDomain", s.recommendDomain)
             .putString("recommendToken", s.recommendToken)

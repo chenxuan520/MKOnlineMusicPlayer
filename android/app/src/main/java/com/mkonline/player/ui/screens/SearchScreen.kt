@@ -143,6 +143,7 @@ fun SearchScreen(
                     page = page,
                     count = 20,
                     filterVip = settings.filterVip,
+                    filterJunk = settings.filterJunk,
                 )
                 results.addAll(list)
                 SearchHolder.hasMore = SearchHolder.source != "all" && list.size >= 20

@@ -432,7 +432,7 @@ private fun FindReplacementDialog(
         loading = true
         error = null
         try {
-            val found = api.searchAlternatives(oldSong, perSource = 3, filterVip = settings.filterVip)
+            val found = api.searchAlternatives(oldSong, perSource = 3, filterVip = settings.filterVip, filterJunk = settings.filterJunk)
             candidates.clear()
             candidates.addAll(found)
         } catch (e: Exception) {
@@ -551,7 +551,7 @@ private fun BatchReplaceDialog(
             for ((i, song) in deadSongs.withIndex()) {
                 progress = "搜索替代源 ${i + 1}/${deadSongs.size}：${song.name}"
                 val cands = try {
-                    api.searchAlternatives(song, perSource = 2, filterVip = settings.filterVip)
+                    api.searchAlternatives(song, perSource = 2, filterVip = settings.filterVip, filterJunk = settings.filterJunk)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     emptyList()
