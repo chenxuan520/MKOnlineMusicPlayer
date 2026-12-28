@@ -42,4 +42,24 @@ jscoverage_lib/
 bower_components/
 dist/
 
+# Serverless builds & local migration outputs
+cloudflare/public/
+cloudflare/.wrangler/
+cloudflare/.test-*
+edgeone/dist/
+edgeone/.edgeone/
+migration-*.sql
+migration-*.json
+.dev.vars
+.env
+.env.*
+package-lock.json
+
+# Allow Cloudflare & EdgeOne project config JSON files (overrides global *.json)
+!cloudflare/package.json
+!cloudflare/tsconfig.json
+!edgeone/package.json
+!edgeone/tsconfig.json
+!edgeone/edgeone.json
+
 .user.ini

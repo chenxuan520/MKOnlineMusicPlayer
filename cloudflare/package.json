@@ -1,0 +1,19 @@
+{
+  "name": "mkonline-music-player-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-assets": "node scripts/sync-assets.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run sync-assets && npm run typecheck",
+    "dev": "npm run sync-assets && wrangler dev",
+    "deploy": "npm run sync-assets && wrangler deploy",
+    "test": "node --test test/worker.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2",
+    "wrangler": "^4.0.0"
+  }
+}

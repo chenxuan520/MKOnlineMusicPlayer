@@ -1,0 +1,17 @@
+{
+  "name": "mkonline-music-player-edgeone",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "dev": "npm run build && edgeone makers dev",
+    "deploy": "npm run build && edgeone makers deploy",
+    "test": "npm run build && node --test test/edgeone.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}
