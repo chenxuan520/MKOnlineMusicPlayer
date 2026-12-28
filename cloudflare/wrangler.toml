@@ -22,11 +22,11 @@ CACHE_TTL_SECONDS = "600"
 
 # ===== 持久化存储（二选一，推荐 D1 强一致性；两者都不配则回退内存仅适合临时体验） =====
 
-# 方式一（推荐）：Cloudflare D1 SQLite（先运行 `npx wrangler d1 create mkplayer-db` 后取消注释填入 database_id）
-# [[d1_databases]]
-# binding = "DB"
-# database_name = "mkplayer-db"
-# database_id = "YOUR_D1_DATABASE_ID"
+# 方式一（推荐）：Cloudflare D1 SQLite（强一致性持久化收藏）
+[[d1_databases]]
+binding = "DB"
+database_name = "mkplayer-db"
+database_id = "f316e260-8706-4fdc-b103-819e64976c5b"
 
 # 方式二：Cloudflare KV（先运行 `npx wrangler kv namespace create MK_KV` 后取消注释填入 id）
 # [[kv_namespaces]]
