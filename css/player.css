@@ -1181,14 +1181,22 @@ body {
     right: 0;
 }
 #layer-form-content .source-radio {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px 4px;
+    align-items: center;
+}
+#layer-form-content .source-radio > label {
     display: flex;
-    justify-content: space-around;
+    align-items: center;
+    white-space: nowrap;
 }
 #layer-form-content .source-radio .layui-icon {
     margin-right: 4px;
 }
 #layer-form-content .source-radio .layui-form-radio {
     margin: 0;
+    padding-right: 0;
 }
 
 /* 评论弹窗样式 */
