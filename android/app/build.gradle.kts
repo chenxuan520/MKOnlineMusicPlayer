@@ -12,13 +12,35 @@ android {
         applicationId = "com.mkonline.player"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // 用 Git 提交数作为单调递增且本机/CI 完全一致的 versionCode，保证每次更新均可直接覆盖安装不降级
+        val gitCommitCount = runCatching {
+            val proc = ProcessBuilder("git", "rev-list", "--count", "HEAD")
+                .directory(rootProject.projectDir)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            if (proc.waitFor() == 0) out.toIntOrNull() else null
+        }.getOrNull() ?: 1
+        versionCode = gitCommitCount.coerceAtLeast(1)
+        versionName = "1.0.$versionCode"
+    }
+
+    // 固定项目内 debug.keystore（同时支持环境变量覆盖），确保本机编译与 GitHub Actions CI 产出同一签名，
+    // 以后任意渠道升级 APK 均可直接覆盖安装，不再因签名不一致被迫卸载清空本地配置/收藏。
+    signingConfigs {
+        getByName("debug") {
+            val customStore = System.getenv("SIGNING_STORE_FILE")?.takeIf { it.isNotBlank() }?.let { file(it) }
+            storeFile = customStore ?: file("debug.keystore")
+            storePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: "android"
+            keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: "androiddebugkey"
+            keyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: "android"
+        }
     }
 
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             isMinifyEnabled = false
@@ -27,7 +49,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 复用 debug keystore 签名，避免 CI 上 unsigned APK 上传失败；正式发布请改用独立秘钥
+            // 与 debug 共用固定签名，避免 CI/本机签名漂移；如需上架商店可通过 SIGNING_* 环境变量替换
             signingConfig = signingConfigs.getByName("debug")
         }
     }
