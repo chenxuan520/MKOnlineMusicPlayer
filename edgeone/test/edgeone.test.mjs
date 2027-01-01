@@ -120,6 +120,44 @@ test('edgeone bundled edge-functions/api.js: global MK_KV binding, sources, auth
     const remJson = await remRes.json();
     assert.equal(remJson.removed.length, 1);
     assert.equal(remJson.removed[0].id, 'song-1');
+
+    // 验证 EdgeOne KV 写后立刻读走本机 write-through 缓存（即使远端 KV 返回滞后旧值也不丢新写入）
+    const staleKv = {
+      data: new Map(),
+      async get() {
+        // 模拟边缘节点最终一致性延迟：始终返回空
+        return null;
+      },
+      async put(k, v) {
+        this.data.set(k, v);
+      },
+      async delete(k) {
+        this.data.delete(k);
+      },
+    };
+    globalThis.MK_KV = staleKv;
+    const addStale = await apiMod.onRequest({
+      request: new Request('https://music.edgeone.app/api', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          types: 'collections',
+          action: 'add',
+          id: 'song-wt',
+          source: 'netease',
+          name: '夜曲',
+          artist: '周杰伦',
+        }).toString(),
+      }),
+      env: {},
+    });
+    assert.equal((await addStale.json()).success, true);
+    const listStale = await apiMod.onRequest({
+      request: new Request('https://music.edgeone.app/api?types=collections&action=list'),
+      env: {},
+    });
+    const listStaleJson = await listStale.json();
+    assert.equal(listStaleJson.collections.some((c) => c.id === 'song-wt'), true);
   } finally {
     delete globalThis.MK_KV;
   }

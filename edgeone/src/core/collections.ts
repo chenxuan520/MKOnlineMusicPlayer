@@ -32,9 +32,22 @@ export async function handleCollectionsAction(
 
   switch (action) {
     case 'add': {
+      if (!id || !source) {
+        return { success: false, message: '缺少歌曲 ID 或音源' };
+      }
       const exists = collections.some((s) => String(s.id) === String(id) && String(s.source) === String(source));
       if (!exists) {
-        collections.push({ id, name, artist, album, source, url_id, pic_id, lyric_id, pic });
+        collections.push({
+          id,
+          name,
+          artist,
+          album,
+          source,
+          url_id: url_id || id,
+          pic_id,
+          lyric_id: lyric_id || id,
+          pic,
+        });
         await storage.putJson(COLLECTIONS_KEY, collections);
         return { success: true, message: '歌曲已收藏' };
       }
@@ -83,16 +96,34 @@ export async function handleCollectionsAction(
       if (!Array.isArray(reordered)) {
         return { success: false, message: '排序数据格式错误' };
       }
-      const existingKeys = collections.map((s) => `${s.id}_${s.source}`).sort();
-      const newKeys = reordered.map((s: any) => `${s?.id ?? ''}_${s?.source ?? ''}`).sort();
+      // 仅按客户端提供的 id+source 重排服务端存量记录，防止篡改字段
+      const byKey = new Map<string, CollectionItem>();
+      const existingKeys: string[] = [];
+      for (const s of collections) {
+        const k = `${String(s.id)}\0${String(s.source)}`;
+        existingKeys.push(k);
+        byKey.set(k, s);
+      }
+      const newKeys: string[] = [];
+      const trustedOrdered: CollectionItem[] = [];
+      for (const item of reordered) {
+        if (!item || typeof item !== 'object') continue;
+        const k = `${String((item as any).id ?? '')}\0${String((item as any).source ?? '')}`;
+        newKeys.push(k);
+        const found = byKey.get(k);
+        if (found) trustedOrdered.push(found);
+      }
+      const sortedExisting = [...existingKeys].sort();
+      const sortedNew = [...newKeys].sort();
       if (
-        existingKeys.length !== newKeys.length ||
-        existingKeys.some((k, i) => k !== newKeys[i])
+        sortedExisting.length !== sortedNew.length ||
+        trustedOrdered.length !== collections.length ||
+        sortedExisting.some((k, i) => k !== sortedNew[i])
       ) {
         return { success: false, message: '排序数据不一致' };
       }
       // 客户端发来的是显示序（最新在前），落盘前反转回追加序（最早在前）
-      await storage.putJson(COLLECTIONS_KEY, [...reordered].reverse());
+      await storage.putJson(COLLECTIONS_KEY, [...trustedOrdered].reverse());
       return { success: true, message: '收藏列表排序已保存' };
     }
 
@@ -102,6 +133,9 @@ export async function handleCollectionsAction(
     }
 
     case 'removed_add': {
+      if (!id || !source) {
+        return { success: false, message: '缺少歌曲 ID 或音源' };
+      }
       const inCollection = collections.some((s) => String(s.id) === String(id) && String(s.source) === String(source));
       if (inCollection) {
         return { success: true, message: '歌曲仍在收藏中，跳过记录' };
@@ -115,9 +149,9 @@ export async function handleCollectionsAction(
         artist,
         album,
         source,
-        url_id,
+        url_id: url_id || id,
         pic_id,
-        lyric_id,
+        lyric_id: lyric_id || id,
         pic,
         removed_at: Math.floor(Date.now() / 1000),
       });

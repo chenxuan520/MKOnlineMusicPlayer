@@ -220,8 +220,9 @@ export async function handleApiRequest(
       const id = params.id || '';
       const songName = params.name || '';
       const songArtist = params.artist || '';
+      const bypassCache = Boolean(params._t) || params.nocache === '1';
       const cacheKey = `mkplayer:cache:lyric:${source}:${md5Hex(`${id}|${songName}|${songArtist}`)}`;
-      if (config.cacheTtlSeconds > 0) {
+      if (!bypassCache && config.cacheTtlSeconds > 0) {
         const cached = await storage.getJson<{ lyric: string; tlyric: string }>(cacheKey);
         if (cached && cached.lyric) {
           return jsonResp(cached);
@@ -254,7 +255,7 @@ export async function handleApiRequest(
 
     case 'playlist': {
       const id = params.id || '';
-      const cacheKey = `mkplayer:cache:playlist:${md5Hex(id)}`;
+      const cacheKey = `mkplayer:cache:playlist:${source}:${md5Hex(id)}`;
       if (config.cacheTtlSeconds > 0) {
         const cached = await storage.getJson<string>(cacheKey);
         if (cached) return jsonResp(cached);
@@ -357,7 +358,8 @@ export async function handleApiRequest(
             return jsonResp({ code: 0, url: '', msg: 'B站音轨解析失败' }, true);
           }
           const safeFile = `${name}${artist ? ' - ' + artist : ''}.m4a`;
-          const dlUrl = `${reqUrl.origin}/api.php?types=bili_stream&id=${encodeURIComponent(bvid)}&download=1&filename=${encodeURIComponent(safeFile)}`;
+          const effectiveOrigin = `${isHttpsReq ? 'https' : reqUrl.protocol.replace(/:$/, '')}://${reqUrl.host}`;
+          const dlUrl = `${effectiveOrigin}/api.php?types=bili_stream&id=${encodeURIComponent(bvid)}&download=1&filename=${encodeURIComponent(safeFile)}`;
           return jsonResp({ code: 1, url: dlUrl, msg: '歌曲url获取成功' }, true);
         } catch {
           return jsonResp({ code: 0, url: '', msg: 'B站音轨解析失败' }, true);

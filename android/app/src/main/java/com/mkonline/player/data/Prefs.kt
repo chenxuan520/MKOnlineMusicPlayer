@@ -59,6 +59,9 @@ class Prefs(context: Context) {
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<Settings> = _settings
 
+    private val _history = MutableStateFlow<List<Song>>(loadHistory())
+    val history: StateFlow<List<Song>> = _history
+
     private fun load(): Settings = Settings(
         appMode = AppMode.fromInt(sp.getInt("appMode", 0)),
         serverUrl = sp.getString("serverUrl", "") ?: "",
@@ -101,7 +104,7 @@ class Prefs(context: Context) {
 
     // ---------- 播放队列持久化 ----------
 
-    fun saveQueue(queue: List<Song>, index: Int) {
+    fun saveQueue(queue: List<Song>, index: Int) = synchronized(localLock) {
         val arr = JSONArray()
         queue.forEach { arr.put(it.toJson()) }
         sp.edit()
@@ -110,9 +113,9 @@ class Prefs(context: Context) {
             .apply()
     }
 
-    fun loadQueue(): Pair<List<Song>, Int> {
-        val raw = sp.getString("queue", null) ?: return emptyList<Song>() to 0
-        return runCatching {
+    fun loadQueue(): Pair<List<Song>, Int> = synchronized(localLock) {
+        val raw = sp.getString("queue", null) ?: return@synchronized emptyList<Song>() to 0
+        runCatching {
             val arr = JSONArray(raw)
             val list = ArrayList<Song>(arr.length())
             for (i in 0 until arr.length()) {
@@ -125,7 +128,7 @@ class Prefs(context: Context) {
 
     // ---------- 播放历史（去重、最新在前、上限 100） ----------
 
-    fun loadHistory(): MutableList<Song> {
+    private fun readHistoryUnlocked(): MutableList<Song> {
         val raw = sp.getString("history", null) ?: return mutableListOf()
         return runCatching {
             val arr = JSONArray(raw)
@@ -137,21 +140,32 @@ class Prefs(context: Context) {
         }.getOrElse { mutableListOf() }
     }
 
-    fun saveHistory(list: List<Song>) {
+    fun loadHistory(): MutableList<Song> = synchronized(localLock) {
+        readHistoryUnlocked()
+    }
+
+    fun saveHistory(list: List<Song>) = synchronized(localLock) {
         val arr = JSONArray()
         list.forEach { arr.put(it.toJson()) }
         sp.edit().putString("history", arr.toString()).apply()
+        _history.value = list.toList()
     }
 
-    fun addHistory(song: Song) {
-        val list = loadHistory()
+    fun addHistory(song: Song) = synchronized(localLock) {
+        val list = readHistoryUnlocked()
         list.removeAll { it.key == song.key }
         list.add(0, song)
         while (list.size > 100) list.removeAt(list.size - 1)
-        saveHistory(list)
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("history", arr.toString()).apply()
+        _history.value = list.toList()
     }
 
-    fun clearHistory() = sp.edit().remove("history").apply()
+    fun clearHistory() = synchronized(localLock) {
+        sp.edit().remove("history").apply()
+        _history.value = emptyList()
+    }
 
     // ---------- 服务端下发的搜索音源缓存（冷启动立即可用，联网后自动刷新） ----------
 

@@ -478,6 +478,8 @@ function updateProgress(){
 // 显示的列表中的某一项点击后的处理函数
 // 参数：歌曲在列表中的编号
 function listClick(no) {
+    // 人工点播切歌时清零连续跳过计数
+    rem.skipVipCount = 0;
     // 记录要播放的歌曲的id
     var tmpid = no;
 
@@ -669,69 +671,67 @@ function play(music) {
                 }
             });
         }
-        $(rem.audio[0]).one('canplaythrough', function() {
-            if (mkPlayer.skipVip && rem.audio[0].duration < 90) { // 如果开启了自动跳过，且歌曲时长短于1.5分钟 (90秒)
+        $(rem.audio[0]).off('canplaythrough.skipVip').one('canplaythrough.skipVip', function() {
+            var dur = rem.audio[0].duration;
+            if (dur >= 90) {
+                rem.skipVipCount = 0;
+                return;
+            }
+            if (mkPlayer.skipVip && dur > 0 && dur < 90) { // 仅对有效时长且短于 90 秒的试听版自动跳过
                 rem.audio[0].pause();
-                layer.msg('歌曲无法播放已自动跳过');
+                var listLen = (musicList[1] && musicList[1].item) ? musicList[1].item.length : 0;
+                rem.skipVipCount = (rem.skipVipCount || 0) + 1;
+                var maxSkips = Math.max(1, Math.min(listLen, 10));
 
                 // 只在"正在播放"列表时从列表中移除这首歌
-                if (rem.dislist === 1 && rem.playid !== undefined && musicList[1] && musicList[1].item && rem.playid < musicList[1].item.length) {
-                    // 记录要移除的歌曲信息，用于UI updating
-                    var musicToRemove = musicList[1].item[rem.playid];
-
-                    // 从播放列表中移除当前歌曲
+                if (rem.dislist === 1 && rem.playid !== undefined && listLen > 0 && rem.playid < listLen) {
+                    layer.msg('歌曲无法播放已自动跳过');
                     musicList[1].item.splice(rem.playid, 1);
-
-                    // 保存更新后的播放列表
                     playerSavedata('playing', musicList[1].item);
-
-                    // 更新UI
-                    // 移除UI中对应的列表项
                     $('.list-item[data-no="' + rem.playid + '"]').remove();
-
-                    // 重新编号列表项和更新 data-no 属性（因为移除了一个项目，后续项的索引都变了）
                     $('.list-item').each(function() {
                         var currentDataNo = parseInt($(this).attr('data-no'));
-                        if (!isNaN(currentDataNo) && currentDataNo > rem.playid) {  // 仅更新原来在被移除项之后的条目
+                        if (!isNaN(currentDataNo) && currentDataNo > rem.playid) {
                             var newDataNo = currentDataNo - 1;
-                            $(this).attr('data-no', newDataNo); // 列表项索引减 1
-                            $(this).find('.list-num').text(newDataNo + 1);  // 显示编号 = 新索引 + 1
-                            // 同步更新内部菜单的索引，避免鼠标点击菜单时出现错位
+                            $(this).attr('data-no', newDataNo);
+                            $(this).find('.list-num').text(newDataNo + 1);
                             $(this).find('.list-menu').attr('data-no', newDataNo);
                         }
                     });
-
-                    // Update the list display
-                    refreshList(); // Refresh the list display after item removal
-
-                    // 如果列表不为空，播放当前索引的新歌曲（因为移除后原索引处是下一首歌）
-                    if (musicList[1].item.length > 0) {
+                    refreshList();
+                    if (musicList[1].item.length > 0 && rem.skipVipCount <= maxSkips) {
                         if (rem.playid >= musicList[1].item.length) {
-                            // 如果原播放位置超出新列表范围，回到开头
                             rem.playid = 0;
                         }
-                        // 重新调用 playList 从当前位置播放新歌曲
                         playList(rem.playid);
-                    } else {
-                        // 如果播放列表为空了，清空播放状态
+                    } else if (musicList[1].item.length === 0) {
+                        rem.skipVipCount = 0;
                         rem.playlist = undefined;
                         rem.playid = undefined;
-
-                        // 清空列表显示
                         rem.mainList.html('');
-                        addListhead();      // 重新添加列表头
-                        addListbar("nodata");   // 列表中没有数据
+                        addListhead();
+                        addListbar("nodata");
+                    } else {
+                        rem.skipVipCount = 0;
+                        layer.msg('连续跳过多首短曲，已暂停自动跳过');
                     }
                     return;
                 } else {
-                    // 不在"正在播放"列表时，只是跳过这首歌
-                    autoNextMusic();
+                    // 非播放列表视图下，仅 1 首歌或连续跳过达上限时停止跳转，避免无限切歌死循环
+                    if (listLen <= 1 || rem.skipVipCount >= maxSkips) {
+                        rem.skipVipCount = 0;
+                        layer.msg('列表内歌曲均为试听短曲，已停止自动跳过');
+                        return;
+                    }
+                    layer.msg('歌曲无法播放已自动跳过');
+                    // 单曲循环模式下调用 autoNextMusic 会死循环重播当前短曲，强制切下一首
+                    if (rem.order === 1) {
+                        nextMusic();
+                    } else {
+                        autoNextMusic();
+                    }
                     return;
                 }
-
-                // 播放下一首歌
-                autoNextMusic();
-                return;
             }
         });
     } catch(e) {
@@ -979,5 +979,9 @@ document.onkeydown = function showkey(e) {
     }
     if (ctrl && key == 37 && !isFocus) playList(rem.playid - 1);    // Ctrl+左方向键 切换上一首歌
     if (ctrl && key == 39 && !isFocus) playList(rem.playid + 1);    // Ctrl+右方向键 切换下一首歌
-    if (key == 32 && !isFocus) pause();         // 空格键 播放/暂停歌曲
+    if (key == 32 && !isFocus) {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        pause();         // 空格键 播放/暂停歌曲
+        return false;
+    }
 }

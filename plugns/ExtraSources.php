@@ -87,6 +87,24 @@ class ExtraSources
         return trim(preg_replace('/\s+/', ' ', $s));
     }
 
+    /** 解码歌词 HTML 实体并剔除 UTF-8 BOM，同时保留换行结构。 */
+    public static function cleanLyricText($text)
+    {
+        $s = (string)$text;
+        if (substr($s, 0, 3) === "\xEF\xBB\xBF") {
+            $s = substr($s, 3);
+        }
+        $s = html_entity_decode($s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $s = str_replace("\xC2\xA0", ' ', $s);
+        $s = str_replace(array("\r\n", "\r"), "\n", $s);
+        return trim($s);
+    }
+
+    public static function hasLrcTimestamps($lrc)
+    {
+        return (bool)preg_match('/\[\d{1,3}:\d{1,2}(?:[.:]\d+)?\]/', (string)$lrc);
+    }
+
     private function upgradeHttps($url)
     {
         $u = trim((string)$url);
@@ -199,16 +217,18 @@ class ExtraSources
                 break;
             case 'bilibili':
             case 'audius':
-                // 这些源本身无官方 LRC，走下方 LRCLIB 兜底
+                // 这些源本身无官方 LRC，走下方网易云 + LRCLIB 兜底
                 break;
         }
-        if (trim((string)$res['lyric']) === '' && trim((string)$name) !== '') {
-            $fallback = $this->lyricLrclib($name, $artist);
-            if ($fallback['lyric'] !== '') {
+        $res['lyric'] = self::cleanLyricText(isset($res['lyric']) ? $res['lyric'] : '');
+        $res['tlyric'] = self::cleanLyricText(isset($res['tlyric']) ? $res['tlyric'] : '');
+        if (!self::hasLrcTimestamps($res['lyric']) && trim((string)$name) !== '') {
+            $fallback = $this->lyricFallbackChain($source, $name, $artist);
+            if ($fallback['lyric'] !== '' && (self::hasLrcTimestamps($fallback['lyric']) || $res['lyric'] === '')) {
                 $res = $fallback;
             }
         }
-        return json_encode($res);
+        return json_encode($res, JSON_UNESCAPED_UNICODE);
     }
 
     // ---------- 1. GD 音乐台（joox / gd_netease） ----------
@@ -350,8 +370,14 @@ class ExtraSources
                     $next = $raw[$i + 1];
                     if ($next === "'") {
                         $out .= "'";
-                    } else {
+                    } elseif (
+                        $next === '"' || $next === '\\' || $next === '/' ||
+                        $next === 'b' || $next === 'f' || $next === 'n' || $next === 'r' || $next === 't' ||
+                        ($next === 'u' && $i + 5 < $len && preg_match('/^[0-9a-fA-F]{4}$/', substr($raw, $i + 2, 4)))
+                    ) {
                         $out .= '\\' . $next;
+                    } else {
+                        $out .= '\\\\' . (ord($next) < 0x20 ? ' ' : $next);
                     }
                     $i++;
                     continue;
@@ -487,14 +513,32 @@ class ExtraSources
             return array('lyric' => '', 'tlyric' => '');
         }
         $lines = array();
+        $hasText = false;
         foreach ($data['lrclist'] as $row) {
             if (!is_array($row) || !isset($row['time']) || !isset($row['lineLyric'])) {
                 continue;
             }
-            $sec = (float)$row['time'];
-            $min = (int)floor($sec / 60);
-            $rem = $sec - ($min * 60);
-            $lines[] = sprintf('[%02d:%05.2f]%s', $min, $rem, trim((string)$row['lineLyric']));
+            $timeRaw = trim((string)$row['time']);
+            if ($timeRaw === '' || !is_numeric($timeRaw)) {
+                continue;
+            }
+            $sec = (float)$timeRaw;
+            if ($sec < 0) {
+                continue;
+            }
+            $totalCs = (int)round($sec * 100);
+            $min = (int)floor($totalCs / 6000);
+            $remCs = $totalCs % 6000;
+            $secInt = (int)floor($remCs / 100);
+            $cs = $remCs % 100;
+            $lineText = $this->decodeHtml((string)$row['lineLyric']);
+            if ($lineText !== '') {
+                $hasText = true;
+            }
+            $lines[] = sprintf('[%02d:%02d.%02d]%s', $min, $secInt, $cs, $lineText);
+        }
+        if (!$hasText) {
+            return array('lyric' => '', 'tlyric' => '');
         }
         return array('lyric' => implode("\n", $lines), 'tlyric' => '');
     }
@@ -550,7 +594,7 @@ class ExtraSources
         return $out;
     }
 
-    public function resolveBilibiliAudioUrl($bvid)
+    public function resolveBilibiliAudioUrl($bvid, $bypassCache = false)
     {
         $bvid = trim((string)$bvid);
         if (!preg_match('/^BV[0-9A-Za-z]{10}$/', $bvid)) {
@@ -561,7 +605,11 @@ class ExtraSources
         $cacheFile = '';
         if ($this->cachePath !== '' && is_dir($this->cachePath)) {
             $cacheFile = rtrim($this->cachePath, '/') . '/bili_audio_' . $bvid . '.json';
-            if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < 600) {
+            if ($bypassCache) {
+                if (file_exists($cacheFile)) {
+                    @unlink($cacheFile);
+                }
+            } elseif (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < 600) {
                 $cached = json_decode((string)file_get_contents($cacheFile), true);
                 if (is_array($cached) && !empty($cached['url']) && $this->isAllowedBiliHost((string)$cached['url'])) {
                     return (string)$cached['url'];
@@ -569,7 +617,7 @@ class ExtraSources
             }
         }
 
-        $hdr = array('Referer' => 'https://www.bilibili.com/');
+        $hdr = $this->biliHeaders();
         $plResp = $this->httpRequest('https://api.bilibili.com/x/player/pagelist?bvid=' . rawurlencode($bvid), $hdr, null, 10);
         if ($plResp['code'] !== 200 || $plResp['body'] === '') {
             return '';
@@ -713,20 +761,13 @@ class ExtraSources
      * 为浏览器 <audio> 和服务端模式代理 B 站音频流（附带 Referer 与 Range 透传）。
      * 仅接受严格校验过的 BV 号，并验证目标域名为 B 站 CDN，杜绝 SSRF。
      */
-    public function streamBilibiliAudio($bvid)
+    public function streamBilibiliAudio($bvid, $downloadFilename = '')
     {
         $bvid = trim((string)$bvid);
         if (!preg_match('/^BV[0-9A-Za-z]{10}$/', $bvid)) {
             http_response_code(400);
             header('Content-Type: text/plain; charset=utf-8');
             echo 'Invalid bvid';
-            exit;
-        }
-        $audioUrl = $this->resolveBilibiliAudioUrl($bvid);
-        if ($audioUrl === '' || !$this->isAllowedBiliHost($audioUrl)) {
-            http_response_code(404);
-            header('Content-Type: text/plain; charset=utf-8');
-            echo 'Audio stream unavailable';
             exit;
         }
 
@@ -745,101 +786,154 @@ class ExtraSources
             $reqHeaders[] = 'Range: ' . trim($_SERVER['HTTP_RANGE']);
         }
 
-        // 手动跟随最多 3 次重定向并逐跳校验域名，避免 302 头部污染下游且杜绝开放重定向 SSRF
-        $finalUrl = $audioUrl;
-        for ($hop = 0; $hop < 3; $hop++) {
-            $probe = curl_init();
-            curl_setopt($probe, CURLOPT_URL, $finalUrl);
-            curl_setopt($probe, CURLOPT_NOBODY, true);
-            curl_setopt($probe, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($probe, CURLOPT_FOLLOWLOCATION, false);
-            curl_setopt($probe, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-            curl_setopt($probe, CURLOPT_HTTPHEADER, array('Referer: https://www.bilibili.com/'));
-            curl_setopt($probe, CURLOPT_USERAGENT, self::UA);
-            curl_setopt($probe, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($probe, CURLOPT_SSL_VERIFYHOST, false);
-            curl_setopt($probe, CURLOPT_CONNECTTIMEOUT, 8);
-            curl_setopt($probe, CURLOPT_TIMEOUT, 10);
-            $loc = '';
-            curl_setopt($probe, CURLOPT_HEADERFUNCTION, function ($ch, $line) use (&$loc) {
-                if (stripos($line, 'Location:') === 0) {
-                    $loc = trim(substr($line, 9));
-                }
-                return strlen($line);
-            });
-            curl_exec($probe);
-            $st = (int)curl_getinfo($probe, CURLINFO_HTTP_CODE);
-            curl_close($probe);
-            if (in_array($st, array(301, 302, 303, 307, 308), true) && $loc !== '') {
-                if (strpos($loc, '//') === 0) {
-                    $loc = 'https:' . $loc;
-                }
-                if (!$this->isAllowedBiliHost($loc)) {
-                    http_response_code(502);
-                    header('Content-Type: text/plain; charset=utf-8');
-                    echo 'Blocked redirect host';
-                    exit;
-                }
-                $finalUrl = $loc;
-                continue;
+        $safeDownloadName = '';
+        if (trim((string)$downloadFilename) !== '') {
+            $safeDownloadName = trim(preg_replace('/[\x00-\x1f\x7f\\\\\/:*?"<>|]/', '_', (string)$downloadFilename));
+            if ($safeDownloadName === '' || $safeDownloadName === '.' || $safeDownloadName === '..') {
+                $safeDownloadName = $bvid . '.m4a';
             }
-            break;
         }
 
-        $bytesSent = 0;
-        $ch = curl_init();
-        curl_setopt($ch, CURLOPT_URL, $finalUrl);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $reqHeaders);
-        curl_setopt($ch, CURLOPT_USERAGENT, self::UA);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
-        curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 0);
-        $headerMap = array(
-            'content-type' => 'Content-Type',
-            'content-length' => 'Content-Length',
-            'content-range' => 'Content-Range',
-            'accept-ranges' => 'Accept-Ranges',
-            'etag' => 'ETag',
-            'last-modified' => 'Last-Modified',
-        );
-        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) use ($headerMap) {
-            $len = strlen($headerLine);
-            $trimmed = trim($headerLine);
-            if (preg_match('/^HTTP\/\S+\s+(\d{3})/i', $trimmed, $m)) {
-                http_response_code((int)$m[1]);
-                return $len;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $audioUrl = $this->resolveBilibiliAudioUrl($bvid, $attempt > 0);
+            if ($audioUrl === '' || !$this->isAllowedBiliHost($audioUrl)) {
+                http_response_code(404);
+                header('Content-Type: text/plain; charset=utf-8');
+                echo 'Audio stream unavailable';
+                exit;
             }
-            $colon = strpos($trimmed, ':');
-            if ($colon !== false) {
-                $name = strtolower(trim(substr($trimmed, 0, $colon)));
-                $value = trim(substr($trimmed, $colon + 1));
-                if (isset($headerMap[$name])) {
-                    if ($name === 'content-type' && (stripos($value, 'octet-stream') !== false || $value === '')) {
-                        $value = 'audio/mp4';
+
+            // 手动跟随最多 3 次重定向并逐跳校验域名，避免 302 头部污染下游且杜绝开放重定向 SSRF
+            $finalUrl = $audioUrl;
+            $probeStatus = 200;
+            for ($hop = 0; $hop < 3; $hop++) {
+                $probe = curl_init();
+                curl_setopt($probe, CURLOPT_URL, $finalUrl);
+                curl_setopt($probe, CURLOPT_NOBODY, true);
+                curl_setopt($probe, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($probe, CURLOPT_FOLLOWLOCATION, false);
+                curl_setopt($probe, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+                curl_setopt($probe, CURLOPT_HTTPHEADER, array('Referer: https://www.bilibili.com/', 'Origin: https://www.bilibili.com'));
+                curl_setopt($probe, CURLOPT_USERAGENT, self::UA);
+                curl_setopt($probe, CURLOPT_SSL_VERIFYPEER, false);
+                curl_setopt($probe, CURLOPT_SSL_VERIFYHOST, false);
+                curl_setopt($probe, CURLOPT_CONNECTTIMEOUT, 8);
+                curl_setopt($probe, CURLOPT_TIMEOUT, 10);
+                $loc = '';
+                curl_setopt($probe, CURLOPT_HEADERFUNCTION, function ($ch, $line) use (&$loc) {
+                    if (stripos($line, 'Location:') === 0) {
+                        $loc = trim(substr($line, 9));
                     }
-                    header($headerMap[$name] . ': ' . $value, true);
+                    return strlen($line);
+                });
+                curl_exec($probe);
+                $st = (int)curl_getinfo($probe, CURLINFO_HTTP_CODE);
+                curl_close($probe);
+                $probeStatus = $st;
+                if (in_array($st, array(301, 302, 303, 307, 308), true) && $loc !== '') {
+                    if (strpos($loc, '//') === 0) {
+                        $loc = 'https:' . $loc;
+                    } elseif (strpos($loc, '/') === 0) {
+                        $parts = parse_url($finalUrl);
+                        if (is_array($parts) && !empty($parts['scheme']) && !empty($parts['host'])) {
+                            $port = !empty($parts['port']) ? ':' . $parts['port'] : '';
+                            $loc = $parts['scheme'] . '://' . $parts['host'] . $port . $loc;
+                        }
+                    }
+                    if (!$this->isAllowedBiliHost($loc)) {
+                        http_response_code(502);
+                        header('Content-Type: text/plain; charset=utf-8');
+                        echo 'Blocked redirect host';
+                        exit;
+                    }
+                    $finalUrl = $loc;
+                    continue;
                 }
+                break;
             }
-            return $len;
-        });
-        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use (&$bytesSent) {
-            $n = strlen($chunk);
-            $bytesSent += $n;
-            echo $chunk;
-            if (function_exists('flush')) {
-                @flush();
+
+            // 若缓存链接已过期/失效(0 / 4xx / 5xx)或重定向超限，清缓存重试一次
+            if ($attempt === 0 && ($probeStatus === 0 || $probeStatus >= 300)) {
+                continue;
             }
-            return $n;
-        });
-        $ok = curl_exec($ch);
-        curl_close($ch);
-        if (!$ok && $bytesSent === 0 && !headers_sent()) {
-            http_response_code(502);
-            header('Content-Type: text/plain; charset=utf-8');
-            echo 'Upstream stream failed';
+            if ($probeStatus === 0 || $probeStatus >= 300) {
+                http_response_code($probeStatus >= 400 ? $probeStatus : 502);
+                header('Content-Type: text/plain; charset=utf-8');
+                echo 'Audio stream unavailable';
+                exit;
+            }
+
+            $bytesSent = 0;
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_URL, $finalUrl);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, $reqHeaders);
+            curl_setopt($ch, CURLOPT_USERAGENT, self::UA);
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 0);
+            $headerMap = array(
+                'content-type' => 'Content-Type',
+                'content-length' => 'Content-Length',
+                'content-range' => 'Content-Range',
+                'accept-ranges' => 'Accept-Ranges',
+                'etag' => 'ETag',
+                'last-modified' => 'Last-Modified',
+            );
+            $sentDisposition = false;
+            $upstreamStatus = 200;
+            curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) use ($headerMap, $safeDownloadName, &$sentDisposition, &$upstreamStatus) {
+                $len = strlen($headerLine);
+                $trimmed = trim($headerLine);
+                if (preg_match('/^HTTP\/\S+\s+(\d{3})/i', $trimmed, $m)) {
+                    $upstreamStatus = (int)$m[1];
+                    http_response_code($upstreamStatus);
+                    header('X-Content-Type-Options: nosniff', true);
+                    if ($upstreamStatus >= 200 && $upstreamStatus < 300 && $safeDownloadName !== '' && !$sentDisposition) {
+                        header("Content-Disposition: attachment; filename*=UTF-8''" . rawurlencode($safeDownloadName), true);
+                        $sentDisposition = true;
+                    }
+                    return $len;
+                }
+                $colon = strpos($trimmed, ':');
+                if ($colon !== false) {
+                    $name = strtolower(trim(substr($trimmed, 0, $colon)));
+                    $value = trim(substr($trimmed, $colon + 1));
+                    if (isset($headerMap[$name])) {
+                        if ($name === 'content-type') {
+                            if ($upstreamStatus >= 400) {
+                                $value = 'text/plain; charset=utf-8';
+                            } elseif (stripos($value, 'octet-stream') !== false || stripos($value, 'video/') === 0 || $value === '') {
+                                $value = 'audio/mp4';
+                            }
+                        }
+                        header($headerMap[$name] . ': ' . $value, true);
+                    }
+                }
+                return $len;
+            });
+            curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use (&$bytesSent) {
+                $n = strlen($chunk);
+                $bytesSent += $n;
+                echo $chunk;
+                if (function_exists('flush')) {
+                    @flush();
+                }
+                return $n;
+            });
+            $ok = curl_exec($ch);
+            curl_close($ch);
+            if (!$ok && $bytesSent === 0 && !headers_sent()) {
+                if ($attempt === 0) {
+                    continue;
+                }
+                http_response_code(502);
+                header('Content-Type: text/plain; charset=utf-8');
+                echo 'Upstream stream failed';
+            }
+            exit;
         }
         exit;
     }
@@ -1013,16 +1107,21 @@ class ExtraSources
             }
             $mid = (string)$item['mid'];
             $isPaid = (isset($item['pay']) && $item['pay'] === '付费') ? 1 : 0;
+            $coverUrl = isset($item['cover']) ? $this->upgradeHttps($item['cover']) : '';
+            $albumMid = '';
+            if ($coverUrl !== '' && preg_match('/T002R\d+x\d+M000([0-9A-Za-z]+)/', $coverUrl, $cm)) {
+                $albumMid = $cm[1];
+            }
             $out[] = array(
                 'id' => $mid,
                 'name' => isset($item['song']) ? (string)$item['song'] : '',
                 'artist' => array(isset($item['singer']) ? (string)$item['singer'] : ''),
                 'album' => isset($item['album']) ? (string)$item['album'] : '',
-                'pic_id' => $mid,
+                'pic_id' => $albumMid,
                 'url_id' => $mid,
                 'lyric_id' => $mid,
                 'source' => 'tencent',
-                'pic' => isset($item['cover']) ? $this->upgradeHttps($item['cover']) : '',
+                'pic' => $coverUrl,
                 'pay' => array('pay_play' => $isPaid),
             );
         }
@@ -1087,58 +1186,218 @@ class ExtraSources
         return substr($host, -10) === '.kugou.com' && substr($host, -13) !== '.tx.kugou.com';
     }
 
-    // ---------- 7. LRCLIB 开源同步歌词兜底 ----------
+    // ---------- 7. 歌词三级兜底（网易云免费歌词 → LRCLIB） ----------
 
-    public function lyricLrclib($name, $artist = '')
+    /**
+     * 清洗歌名与歌手，特别处理 B 站标题噪音（UP主昵称、Hi-Res/MV/4K/无损/副标题等）。
+     * @return array array($cleanName, $cleanArtist)
+     */
+    public function parseTitleAndArtistForLyric($source, $name, $artist = '')
     {
-        $cleanName = $this->cleanTitleForLyric($name);
+        $rawName = trim((string)$name);
+        $rawArtist = trim((string)$artist);
+        // B 站的 artist 通常是 UP 主昵称而非原唱歌手，先忽略，尝试从标题拆分真实歌手
+        $effectiveArtist = ($source === 'bilibili') ? '' : $rawArtist;
+
+        $cleanName = $rawName;
+        // 1. 优先提取书名号内的歌名，并尝试从书名号前后提取歌手
+        if (preg_match('/《([^》]+)》/u', $rawName, $m)) {
+            $cleanName = trim($m[1]);
+            if ($effectiveArtist === '') {
+                $outside = trim(str_replace($m[0], ' ', $rawName));
+                $outside = preg_replace('/【[^】]*】|\[[^\]]*\]|\([^)]*\)|（[^）]*）/u', ' ', $outside);
+                $outside = preg_replace('/[｜|\/\-—–]+/u', ' ', $outside);
+                $outside = preg_replace('/(?<![a-z0-9])(hi-?res|flac|mv|4k|8k|hq|sq|official|video|audio|lyrics?|hd|hdr|1080p|60fps)(?![a-z0-9])/i', ' ', $outside);
+                $outside = preg_replace('/(无损音质|无损|纯享版?|完整版|歌词版?|循环歌曲|单曲循环|高清修复|修复版|动态歌词|官方)/u', ' ', $outside);
+                $outside = trim(preg_replace('/\s+/', ' ', $outside));
+                $outsideLen = function_exists('mb_strlen') ? mb_strlen($outside, 'UTF-8') : strlen($outside);
+                if ($outside !== '' && $outsideLen <= 16) {
+                    $effectiveArtist = $outside;
+                }
+            }
+            return array($cleanName, $effectiveArtist);
+        }
+
+        // 2. 去掉常见括号与视频修饰噪声；若去完为空则回退到括号内文字（如【晴天】）
+        $stripped = preg_replace('/【[^】]*】|\[[^\]]*\]|\([^)]*\)|（[^）]*）/u', ' ', $rawName);
+        $stripped = preg_replace('/[｜|].*$/u', ' ', $stripped);
+        $stripped = preg_replace('/(?<![a-z0-9])(hi-?res|flac|mv|4k|8k|hq|sq|official|video|audio|lyrics?|hd|hdr|1080p|60fps)(?![a-z0-9])/i', ' ', $stripped);
+        $stripped = preg_replace('/(无损音质|无损|纯享版?|完整版|歌词版?|循环歌曲|单曲循环|高清修复|修复版|动态歌词|官方)/u', ' ', $stripped);
+        $stripped = trim(preg_replace('/\s+/', ' ', $stripped));
+        if ($stripped === '') {
+            if (preg_match('/[【\[（(]([^】\]）)]+)[】\]）)]/u', $rawName, $bm)) {
+                $stripped = trim($bm[1]);
+            }
+        }
+        if ($stripped !== '') {
+            $cleanName = $stripped;
+        }
+
+        // 3. 若形如 "歌手 - 歌名" 且缺少歌手，拆分两段（要求 ASCII '-' 两侧有空白，避免误拆 Anti-Hero）
+        if ($effectiveArtist === '' && preg_match('/^(.{1,24}?)(?:\s+-\s+|\s*[—–]\s*)(.{1,48})$/u', $cleanName, $sm)) {
+            $effectiveArtist = trim($sm[1]);
+            $cleanName = trim($sm[2]);
+        }
+
+        return array(trim($cleanName), trim($effectiveArtist));
+    }
+
+    /** 统一歌词兜底：先查网易云免费中文歌词（不限 VIP），未命中再查 LRCLIB。 */
+    public function lyricFallbackChain($source, $name, $artist = '')
+    {
+        list($cleanName, $cleanArtist) = $this->parseTitleAndArtistForLyric($source, $name, $artist);
         if ($cleanName === '') {
             return array('lyric' => '', 'tlyric' => '');
         }
-        $q = trim($cleanName . ' ' . trim((string)$artist));
-        $url = 'https://lrclib.net/api/search?q=' . rawurlencode($q);
-        $resp = $this->httpRequest($url, array('Accept' => 'application/json'), null, 8);
-        if ($resp['code'] !== 200 || $resp['body'] === '') {
+
+        $plainBackup = array('lyric' => '', 'tlyric' => '');
+
+        // Tier 1: 网易云免费歌词（含 VIP 曲目，中文覆盖率最高）
+        $ne = $this->lyricNeteaseFallback($cleanName, $cleanArtist);
+        if (self::hasLrcTimestamps($ne['lyric'])) {
+            return $ne;
+        }
+        if ($ne['lyric'] !== '') {
+            $plainBackup = $ne;
+        }
+
+        // Tier 2: LRCLIB 开源同步歌词（直接传入已清洗结果，避免二次解析破坏含连字符歌名）
+        $lr = $this->lyricLrclibClean($cleanName, $cleanArtist);
+        if (self::hasLrcTimestamps($lr['lyric'])) {
+            return $lr;
+        }
+        if ($plainBackup['lyric'] === '' && $lr['lyric'] !== '') {
+            $plainBackup = $lr;
+        }
+        return $plainBackup;
+    }
+
+    /** 通过网易云搜索 + 免费歌词接口获取中文同步歌词（即使歌曲是 VIP，歌词依然完全免费）。 */
+    public function lyricNeteaseFallback($cleanName, $cleanArtist = '')
+    {
+        $cleanName = trim((string)$cleanName);
+        if ($cleanName === '') {
             return array('lyric' => '', 'tlyric' => '');
         }
-        $arr = json_decode($resp['body'], true);
-        if (!is_array($arr) || empty($arr)) {
-            // 若带歌手名没命中，仅用清洗后的歌名再查一次
-            if (trim((string)$artist) !== '') {
-                $resp2 = $this->httpRequest('https://lrclib.net/api/search?q=' . rawurlencode($cleanName), array('Accept' => 'application/json'), null, 8);
-                if ($resp2['code'] === 200 && $resp2['body'] !== '') {
-                    $arr = json_decode($resp2['body'], true);
+        $queries = array();
+        $withArt = trim($cleanName . ' ' . trim((string)$cleanArtist));
+        if ($withArt !== '') $queries[] = $withArt;
+        if (trim((string)$cleanArtist) !== '' && $cleanName !== $withArt) $queries[] = $cleanName;
+
+        $normTarget = self::normalizeMatchText($cleanName);
+        $normArtist = self::normalizeMatchText($cleanArtist);
+        $plainCandidate = array('lyric' => '', 'tlyric' => '');
+        $triedIds = array();
+
+        foreach ($queries as $q) {
+            $searchUrl = 'https://music.163.com/api/search/get/web?type=1&limit=6&offset=0&s=' . rawurlencode($q);
+            $resp = $this->httpRequest($searchUrl, array('Referer' => 'https://music.163.com/'), null, 8);
+            if ($resp['code'] !== 200 || $resp['body'] === '') {
+                continue;
+            }
+            $j = json_decode($resp['body'], true);
+            $songs = isset($j['result']['songs']) && is_array($j['result']['songs']) ? $j['result']['songs'] : array();
+            if (empty($songs)) {
+                continue;
+            }
+            $ranked = array();
+            foreach ($songs as $s) {
+                if (empty($s['id'])) continue;
+                $sid = (string)$s['id'];
+                if (isset($triedIds[$sid])) continue;
+                $sName = isset($s['name']) ? (string)$s['name'] : '';
+                $sNorm = self::normalizeMatchText($sName);
+                if ($normTarget !== '' && ($sNorm === '' || (!self::strContains($sNorm, $normTarget) && !self::strContains($normTarget, $sNorm)))) {
+                    continue;
+                }
+                $sArt = '';
+                if (!empty($s['artists']) && is_array($s['artists'])) {
+                    $parts = array();
+                    foreach ($s['artists'] as $ar) {
+                        if (!empty($ar['name'])) $parts[] = (string)$ar['name'];
+                    }
+                    $sArt = implode('/', $parts);
+                }
+                $sc = ($sNorm === $normTarget ? 50 : 25);
+                if ($normArtist !== '' && $sArt !== '') {
+                    $aNorm = self::normalizeMatchText($sArt);
+                    if ($aNorm === $normArtist || self::strContains($aNorm, $normArtist) || self::strContains($normArtist, $aNorm)) {
+                        $sc += 30;
+                    }
+                }
+                $ranked[] = array('id' => $sid, 'score' => $sc);
+            }
+            usort($ranked, function ($a, $b) {
+                return $b['score'] - $a['score'];
+            });
+
+            foreach (array_slice($ranked, 0, 2) as $cand) {
+                $triedIds[$cand['id']] = true;
+                $lrcResp = $this->httpRequest(
+                    'https://music.163.com/api/song/lyric?id=' . rawurlencode($cand['id']) . '&lv=1&tv=1',
+                    array('Referer' => 'https://music.163.com/'),
+                    null,
+                    8
+                );
+                if ($lrcResp['code'] !== 200 || $lrcResp['body'] === '') continue;
+                $lj = json_decode($lrcResp['body'], true);
+                $lrc = self::cleanLyricText(isset($lj['lrc']['lyric']) ? $lj['lrc']['lyric'] : '');
+                $tlrc = self::cleanLyricText(isset($lj['tlyric']['lyric']) ? $lj['tlyric']['lyric'] : '');
+                if (self::hasLrcTimestamps($lrc) || self::hasLrcTimestamps($tlrc)) {
+                    return array('lyric' => $lrc, 'tlyric' => $tlrc);
+                }
+                if ($plainCandidate['lyric'] === '' && $lrc !== '') {
+                    $plainCandidate = array('lyric' => $lrc, 'tlyric' => $tlrc);
                 }
             }
         }
-        if (!is_array($arr)) {
-            return array('lyric' => '', 'tlyric' => '');
-        }
-        foreach ($arr as $item) {
-            if (is_array($item) && !empty($item['syncedLyrics'])) {
-                return array('lyric' => (string)$item['syncedLyrics'], 'tlyric' => '');
-            }
-        }
-        foreach ($arr as $item) {
-            if (is_array($item) && !empty($item['plainLyrics'])) {
-                return array('lyric' => (string)$item['plainLyrics'], 'tlyric' => '');
-            }
-        }
-        return array('lyric' => '', 'tlyric' => '');
+        return $plainCandidate;
     }
 
-    private function cleanTitleForLyric($title)
+    public function lyricLrclib($name, $artist = '')
     {
-        $s = trim((string)$title);
-        // 优先提取书名号内的歌名（常见于 B 站搬运标题，如：【Hi-Res】《晴天》- 周杰伦）
-        if (preg_match('/《([^》]+)》/u', $s, $m)) {
-            return trim($m[1]);
+        list($cleanName, $cleanArtist) = $this->parseTitleAndArtistForLyric('', $name, $artist);
+        return $this->lyricLrclibClean($cleanName, $cleanArtist);
+    }
+
+    private function lyricLrclibClean($cleanName, $cleanArtist = '')
+    {
+        if ($cleanName === '') {
+            return array('lyric' => '', 'tlyric' => '');
         }
-        $s = preg_replace('/【[^】]*】/u', ' ', $s);
-        $s = preg_replace('/\[[^\]]*\]/', ' ', $s);
-        $s = preg_replace('/\([^\)]*\)/', ' ', $s);
-        $s = preg_replace('/（[^）]*）/u', ' ', $s);
-        return trim(preg_replace('/\s+/', ' ', $s));
+        $queries = array();
+        $q = trim($cleanName . ' ' . trim((string)$cleanArtist));
+        if ($q !== '') $queries[] = $q;
+        if (trim((string)$cleanArtist) !== '' && $cleanName !== $q) $queries[] = $cleanName;
+
+        $normTarget = self::normalizeMatchText($cleanName);
+        $plainFallback = '';
+
+        foreach ($queries as $query) {
+            $url = 'https://lrclib.net/api/search?q=' . rawurlencode($query);
+            $resp = $this->httpRequest($url, array('Accept' => 'application/json'), null, 8);
+            if ($resp['code'] !== 200 || $resp['body'] === '') {
+                continue;
+            }
+            $arr = json_decode($resp['body'], true);
+            if (!is_array($arr) || empty($arr)) {
+                continue;
+            }
+            foreach ($arr as $item) {
+                if (!is_array($item)) continue;
+                $trackNorm = self::normalizeMatchText(isset($item['trackName']) ? $item['trackName'] : (isset($item['name']) ? $item['name'] : ''));
+                if ($normTarget !== '' && ($trackNorm === '' || (!self::strContains($trackNorm, $normTarget) && !self::strContains($normTarget, $trackNorm)))) {
+                    continue;
+                }
+                if (!empty($item['syncedLyrics'])) {
+                    return array('lyric' => self::cleanLyricText($item['syncedLyrics']), 'tlyric' => '');
+                }
+                if ($plainFallback === '' && !empty($item['plainLyrics'])) {
+                    $plainFallback = self::cleanLyricText($item['plainLyrics']);
+                }
+            }
+        }
+        return array('lyric' => $plainFallback, 'tlyric' => '');
     }
 
     // ---------- 8. 候选歌曲打分（强过滤 DJ / Live / 变速 / 伴奏；翻唱仅轻扣） & 聚合搜索 ----------
@@ -1192,8 +1451,8 @@ class ExtraSources
                 array('伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版'),
             );
             $hasKw = function ($text, $kw) {
-                if ($kw === 'dj' || $kw === 'live') {
-                    return (bool)preg_match('/(?<![a-z])' . preg_quote($kw, '/') . '(?![a-z])/i', $text);
+                if ($kw === 'dj' || $kw === 'live' || $kw === 'ktv' || $kw === '8d') {
+                    return (bool)preg_match('/(?<![a-z0-9])' . preg_quote($kw, '/') . '(?![a-z0-9])/i', $text);
                 }
                 return ExtraSources::strContains($text, $kw);
             };
@@ -1221,8 +1480,8 @@ class ExtraSources
                 }
             }
 
-            // 轻惩罚词：翻唱（不阻断，仅在有原唱时排原唱后）
-            $mildKeywords = array('翻唱', 'cover', '原唱');
+            // 轻惩罚词：翻唱（不阻断，仅在有原唱时排原唱后；不误伤“原唱”标签）
+            $mildKeywords = array('翻唱', 'cover');
             foreach ($mildKeywords as $kw) {
                 if (self::strContains($queryLower, $kw)) {
                     continue;

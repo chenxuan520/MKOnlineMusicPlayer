@@ -51,6 +51,9 @@ function createMockD1() {
     },
     prepare(sql) {
       return {
+        async run() {
+          return { success: true };
+        },
         bind(...args) {
           return {
             async first() {
@@ -134,12 +137,19 @@ test('matcher: anti-DJ/Live/Speedup heavy penalty, mild cover penalty, query exe
   const sLiveNoFilter = matcherMod.scoreCandidate(live, '晴天', '周杰伦', false);
   const sDjNoFilter = matcherMod.scoreCandidate(dj, '晴天', '周杰伦', false);
   assert.ok(sLiveNoFilter > 0 && sDjNoFilter > 0, `expected positive score when filterJunk=false, got live=${sLiveNoFilter} dj=${sDjNoFilter}`);
+
+  // “原唱”不再被误扣分，且 8d/ktv 词边界不误伤正常单词
+  const yuanChang = { name: '晴天 (原唱版)', artist: ['周杰伦'], album: '叶惠美' };
+  const sYuan = matcherMod.scoreCandidate(yuanChang, '晴天', '周杰伦', true);
+  assert.ok(sYuan > 0, `expected positive score for 原唱, got ${sYuan}`);
+  const normal18d = { name: '18days', artist: ['Band'], album: 'Album' };
+  assert.ok(matcherMod.scoreCandidate(normal18d, '18days', 'Band', true) > 0);
 });
 
 test('helpers: kuwo single-quote JSON, SSRF guard, Bilibili host whitelist', () => {
-  const kwRaw = "{'abslist':[{'SONGNAME':'Don't Stop \"Now\"','ARTIST':'A\\u0026B'}]}";
+  const kwRaw = "{'abslist':[{'SONGNAME':'Don't Stop \"Now\" \\& Go','ARTIST':'A\\u0026B'}]}";
   const parsed = JSON.parse(sourcesMod.kuwoSingleQuotedToJson(kwRaw));
-  assert.equal(parsed.abslist[0].SONGNAME, 'Don\'t Stop "Now"');
+  assert.equal(parsed.abslist[0].SONGNAME, 'Don\'t Stop "Now" \\& Go');
   assert.equal(sourcesMod.decodeHtmlEntities(parsed.abslist[0].ARTIST), 'A&B');
 
   assert.equal(sourcesMod.isPublicHttpUrl('https://music.163.com/song.mp3'), true);
@@ -366,6 +376,135 @@ test('cloudflare router: aggregate search, download SSRF guard, bili_stream rang
   const biliDlJson = await biliDl.json();
   assert.equal(biliDlJson.code, 1);
   assert.ok(biliDlJson.url.startsWith('https://music.example.com/api.php?types=bili_stream&id=BV1xx411c7mD&download=1'));
+  // CACHE_TTL_SECONDS=0 时不应向 KV 写入 bili 缓存键
+  assert.equal([...kv.store.keys()].some((k) => k.includes('bili')), false);
+});
+
+test('cloudflare router: kuwo lyric rollover/decode, bilibili->netease/lrclib fallback, tencent comments', async () => {
+  const kv = createMockKv();
+  const storage = workerMod.createCloudflareStorage({ MK_KV: kv });
+  const config = workerMod.resolveConfig({ CACHE_TTL_SECONDS: '0' });
+
+  const mockFetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.includes('songinfoandlrc')) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            lrclist: [
+              { time: '', lineLyric: 'bad empty time' },
+              { time: '-1', lineLyric: 'bad negative time' },
+              { time: '59.999', lineLyric: 'Rock &amp; Roll&#39;s' },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes('music.163.com/api/search/get/web')) {
+      if (decodeURIComponent(url).includes('稻香')) {
+        return new Response(
+          JSON.stringify({
+            result: {
+              songs: [{ id: 186016, name: '稻香', artists: [{ name: '周杰伦' }] }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      // 模拟“晴天”网易云无结果，触发第二级 LRCLIB 兜底
+      return new Response(JSON.stringify({ result: { songs: [] } }), { status: 200 });
+    }
+    if (url.includes('music.163.com/api/song/lyric?id=186016')) {
+      return new Response(
+        JSON.stringify({
+          lrc: { lyric: '[00:01.00]对这个世界如果你有太多的抱怨' },
+          tlyric: { lyric: '' },
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes('lrclib.net/api/search')) {
+      assert.doesNotMatch(decodeURIComponent(url), /某搬运UP主/);
+      if (decodeURIComponent(url).includes('Anti-Hero')) {
+        return new Response(
+          JSON.stringify([{ trackName: 'Anti-Hero', syncedLyrics: '[00:02.00]It is me, hi' }]),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify([
+          { trackName: '', syncedLyrics: '[00:00.50]空标题不应放行' },
+          { trackName: '完全无关的歌', syncedLyrics: '[00:01.00]错歌' },
+          { trackName: '晴天', syncedLyrics: '[00:05.00]故事的小黄花' },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('fcg_play_single_song.fcg')) {
+      return new Response(JSON.stringify({ data: [{ id: 102065756, mid: '0039MnYb0qxYhV' }] }), { status: 200 });
+    }
+    if (url.includes('fcg_global_comment_h5.fcg')) {
+      assert.match(url, /topid=102065756/);
+      return new Response(
+        JSON.stringify({
+          hot_comment: { commentlist: [{ commentid: 'c1', nick: '乐迷', rootcommentcontent: '好听', time: 1700000000 }] },
+          comment: { commentlist: [] },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  // Kuwo lyric: 跳过空/负时间，59.999 正确进位为 01:00.00，解码 HTML 实体
+  const kwRes = await workerMod.handleApiRequest(
+    new Request('https://example.com/api.php?types=lyric&source=kuwo&id=12345'),
+    { config, storage, runtimeName: 'cloudflare-workers', fetcher: mockFetch }
+  );
+  const kwJson = await kwRes.json();
+  assert.equal(kwJson.lyric, "[01:00.00]Rock & Roll's");
+
+  // Bilibili lyric Tier 1: 命中网易云免费中文歌词
+  const biliNeRes = await workerMod.handleApiRequest(
+    new Request(
+      'https://example.com/api.php?types=lyric&source=bilibili&id=BV1xx411c7mD&name=' +
+        encodeURIComponent('【无损】周杰伦《稻香》') +
+        '&artist=' +
+        encodeURIComponent('某搬运UP主')
+    ),
+    { config, storage, runtimeName: 'cloudflare-workers', fetcher: mockFetch }
+  );
+  assert.equal((await biliNeRes.json()).lyric, '[00:01.00]对这个世界如果你有太多的抱怨');
+
+  // Bilibili lyric Tier 2: 网易云未命中时自动剥离 UP 主、拒绝空标题/错歌，命中 LRCLIB
+  const biliLrcRes = await workerMod.handleApiRequest(
+    new Request(
+      'https://example.com/api.php?types=lyric&source=bilibili&id=BV1xx411c7mD&name=' +
+        encodeURIComponent('【4K无损】周杰伦《晴天》官方MV') +
+        '&artist=' +
+        encodeURIComponent('某搬运UP主')
+    ),
+    { config, storage, runtimeName: 'cloudflare-workers', fetcher: mockFetch }
+  );
+  const biliLrcJson = await biliLrcRes.json();
+  assert.equal(biliLrcJson.lyric, '[00:05.00]故事的小黄花');
+
+  // 含连字符英文歌名 Anti-Hero 不被误拆
+  const hyphenRes = await workerMod.handleApiRequest(
+    new Request('https://example.com/api.php?types=lyric&source=audius&id=abc&name=Anti-Hero&artist='),
+    { config, storage, runtimeName: 'cloudflare-workers', fetcher: mockFetch }
+  );
+  assert.equal((await hyphenRes.json()).lyric, '[00:02.00]It is me, hi');
+
+  // Tencent comments: 通过 fcg_play_single_song 获取真实 topid
+  const qqCmtRes = await workerMod.handleApiRequest(
+    new Request('https://example.com/api.php?types=comments&source=tencent&id=0039MnYb0qxYhV'),
+    { config, storage, runtimeName: 'cloudflare-workers', fetcher: mockFetch }
+  );
+  const qqCmtJson = await qqCmtRes.json();
+  assert.equal(qqCmtJson.hot_comment.length, 1);
+  assert.equal(qqCmtJson.hot_comment[0].content, '好听');
 });
 
 test('cloudflare sync-assets produces public/ with static files and zero PHP/bak files', () => {

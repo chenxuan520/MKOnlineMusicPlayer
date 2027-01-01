@@ -72,10 +72,39 @@ class MemoryStorageAdapter implements StorageAdapter {
 
 class CfKvStorageAdapter implements StorageAdapter {
   readonly backendName = 'cloudflare-kv';
+  // 同 isolate 内按 KV 实例隔离，对永久收藏键做 65s 写穿缓存（含删除负缓存），规避 KV 最终一致性导致的连续删改复活；
+  // 多 isolate 高频写入场景推荐绑定强一致 D1 数据库。
+  private static writeThrough = new WeakMap<
+    KVNamespaceLike,
+    Map<string, { value: string | null; expiresAt: number }>
+  >();
 
   constructor(private readonly kv: KVNamespaceLike) {}
 
+  private cacheMap(): Map<string, { value: string | null; expiresAt: number }> {
+    let m = CfKvStorageAdapter.writeThrough.get(this.kv);
+    if (!m) {
+      m = new Map();
+      CfKvStorageAdapter.writeThrough.set(this.kv, m);
+    }
+    return m;
+  }
+
   async getJson<T>(key: string): Promise<T | null> {
+    const cache = this.cacheMap();
+    const wt = cache.get(key);
+    if (wt) {
+      if (wt.expiresAt > Date.now()) {
+        if (wt.value === null) return null;
+        try {
+          return JSON.parse(wt.value) as T;
+        } catch {
+          cache.delete(key);
+        }
+      } else {
+        cache.delete(key);
+      }
+    }
     const raw = await this.kv.get(key);
     if (raw === null) return null;
     try {
@@ -86,28 +115,40 @@ class CfKvStorageAdapter implements StorageAdapter {
   }
 
   async putJson<T>(key: string, value: T, ttlSeconds?: number): Promise<void> {
+    const serialized = JSON.stringify(value);
     const opts = ttlSeconds && ttlSeconds > 0 ? { expirationTtl: Math.max(60, Math.floor(ttlSeconds)) } : undefined;
-    await this.kv.put(key, JSON.stringify(value), opts);
+    await this.kv.put(key, serialized, opts);
+    if (!ttlSeconds || ttlSeconds <= 0) {
+      this.cacheMap().set(key, { value: serialized, expiresAt: Date.now() + 65_000 });
+    } else {
+      this.cacheMap().delete(key);
+    }
   }
 
   async deleteKey(key: string): Promise<void> {
+    if (key.startsWith('mkplayer:cache:')) {
+      this.cacheMap().delete(key);
+    } else {
+      this.cacheMap().set(key, { value: null, expiresAt: Date.now() + 65_000 });
+    }
     await this.kv.delete(key);
   }
 }
 
 class D1StorageAdapter implements StorageAdapter {
   readonly backendName = 'cloudflare-d1';
-  private static tableReady = false;
+  // 仅在建表成功后用 WeakSet 标记，绝不跨请求共享在途 I/O Promise（workerd 禁止跨请求复用未完成 I/O）
+  private static initializedDbs = new WeakSet<D1DatabaseLike>();
   private static writeCounter = 0;
 
   constructor(private readonly db: D1DatabaseLike) {}
 
   private async ensureTable(): Promise<void> {
-    if (D1StorageAdapter.tableReady) return;
-    await this.db.exec(
-      'CREATE TABLE IF NOT EXISTS mk_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER)'
-    );
-    D1StorageAdapter.tableReady = true;
+    if (D1StorageAdapter.initializedDbs.has(this.db)) return;
+    await this.db
+      .prepare('CREATE TABLE IF NOT EXISTS mk_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER)')
+      .run();
+    D1StorageAdapter.initializedDbs.add(this.db);
   }
 
   async getJson<T>(key: string): Promise<T | null> {

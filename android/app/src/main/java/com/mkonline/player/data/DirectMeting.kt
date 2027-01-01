@@ -50,16 +50,23 @@ internal class DirectMeting(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
         private val PIC_ID_REGEX = Regex("""/(\d+)\.""")
-        private val QQ_DATA_ID_REGEX = Regex("data-id=\"(\\d+?)\"")
+        private val QQ_COVER_MID_REGEX = Regex("""T002R\d+x\d+M000([A-Za-z0-9]+)\.""")
         private val NEWLINE_REGEX = Regex("""[\r\n]+""")
         private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
         private val NUMERIC_ENTITY_REGEX = Regex("""&#(\d+);""")
+        private val HEX_ENTITY_REGEX = Regex("""&#x([0-9a-fA-F]+);""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val BVID_REGEX = Regex("""^BV[0-9A-Za-z]{10}$""")
         private val DIGITS_REGEX = Regex("""^\d+$""")
         private val AUDIUS_ID_REGEX = Regex("""^[0-9A-Za-z_-]+$""")
         private val BOOK_TITLE_REGEX = Regex("""《([^》]+)》""")
         private val BRACKET_NOISE_REGEX = Regex("""【[^】]*】|\[[^\]]*]|\([^)]*\)|（[^）]*）""")
+        private val LYRIC_TIMESTAMP_REGEX = Regex("""\[\d{1,3}:\d{1,2}(?:[.:]\d+)?]""")
+        private val BILI_NOISE_REGEX = Regex(
+            """(?i)(?<![a-z0-9])(mv|official|video|audio|hd|4k|8k|hdr|hi-?res|flac|mp3|lyrics?|lyric|ver\.?|version|live|cover|1080p|60fps)(?![a-z0-9])|官方|高清|完整版|无损|音质|歌词版?|纯享版?|现场版?|翻唱|试听|音乐|单曲|主题曲|片尾曲|片头曲|插曲|动态歌词|高音质""",
+        )
+        private val TITLE_SEP_REGEX = Regex("""\s+[-–—|｜/]\s+|\s*[-–—]\s+""")
+        private val HEX4_REGEX = Regex("""^[0-9a-fA-F]{4}$""")
 
         private val BILI_CDN_SUFFIXES = listOf(
             ".bilivideo.com",
@@ -101,9 +108,21 @@ internal class DirectMeting(
                 if (inStr) {
                     if (ch == '\\' && i + 1 < raw.length) {
                         val next = raw[i + 1]
-                        if (next == '\'') out.append('\'') else {
-                            out.append('\\')
-                            out.append(next)
+                        when {
+                            next == '\'' -> out.append('\'')
+                            next == '"' || next == '\\' || next == '/' || next == 'b' ||
+                                next == 'f' || next == 'n' || next == 'r' || next == 't' -> {
+                                out.append('\\')
+                                out.append(next)
+                            }
+                            next == 'u' && i + 5 < raw.length && HEX4_REGEX.matches(raw.substring(i + 2, i + 6)) -> {
+                                out.append('\\')
+                                out.append(next)
+                            }
+                            else -> {
+                                out.append("\\\\")
+                                out.append(if (next < '\u0020') ' ' else next)
+                            }
                         }
                         i += 2
                         continue
@@ -141,20 +160,53 @@ internal class DirectMeting(
                 .replace("\\\\u0026", "&")
                 .replace("\\u0026", "&")
                 .replace("\\/", "/")
-                .replace("&nbsp;", " ")
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
+                .replace("&nbsp;", " ", ignoreCase = true)
+                .replace("&amp;", "&", ignoreCase = true)
+                .replace("&lt;", "<", ignoreCase = true)
+                .replace("&gt;", ">", ignoreCase = true)
+                .replace("&quot;", "\"", ignoreCase = true)
+                .replace("&apos;", "'", ignoreCase = true)
                 .replace("&#39;", "'")
-                .replace("&#x27;", "'")
+                .replace("&#x27;", "'", ignoreCase = true)
                 .replace("\u00A0", " ")
             s = NUMERIC_ENTITY_REGEX.replace(s) { m ->
                 val cp = m.groupValues[1].toIntOrNull()
                 if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else ""
             }
+            s = HEX_ENTITY_REGEX.replace(s) { m ->
+                val cp = m.groupValues[1].toIntOrNull(16)
+                if (cp != null && cp in 32..0x10FFFF) String(Character.toChars(cp)) else ""
+            }
             return WHITESPACE_REGEX.replace(s, " ").trim()
         }
+
+        /** 解码歌词 HTML 实体并剔除 UTF-8 BOM，同时保留换行结构。 */
+        internal fun cleanLyricText(raw: String): String {
+            var s = raw.removePrefix("\uFEFF")
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .replace("&nbsp;", " ", ignoreCase = true)
+                .replace("&amp;", "&", ignoreCase = true)
+                .replace("&lt;", "<", ignoreCase = true)
+                .replace("&gt;", ">", ignoreCase = true)
+                .replace("&quot;", "\"", ignoreCase = true)
+                .replace("&apos;", "'", ignoreCase = true)
+                .replace("&#39;", "'")
+                .replace("&#x27;", "'", ignoreCase = true)
+                .replace("\u00A0", " ")
+            s = NUMERIC_ENTITY_REGEX.replace(s) { m ->
+                val cp = m.groupValues[1].toIntOrNull()
+                if (cp != null && cp in 10..0x10FFFF) String(Character.toChars(cp)) else ""
+            }
+            s = HEX_ENTITY_REGEX.replace(s) { m ->
+                val cp = m.groupValues[1].toIntOrNull(16)
+                if (cp != null && cp in 10..0x10FFFF) String(Character.toChars(cp)) else ""
+            }
+            return s.trim()
+        }
+
+        internal fun hasLrcTimestamps(lrc: String): Boolean =
+            LYRIC_TIMESTAMP_REGEX.containsMatchIn(lrc)
 
         internal fun cleanTitleForLyric(title: String): String {
             val trimmed = title.trim()
@@ -162,6 +214,74 @@ internal class DirectMeting(
                 return it
             }
             return WHITESPACE_REGEX.replace(BRACKET_NOISE_REGEX.replace(trimmed, " "), " ").trim()
+        }
+
+        /**
+         * 从标题与歌手提取用于跨源搜歌词的干净 (歌名, 歌手)：
+         * - B 站视频的 artist 是 UP 主而非原唱，直接忽略，避免污染歌词检索；
+         * - 自动识别《歌名》与 “歌手 - 歌名” 结构并剔除【无损/MV/高清】等噪声词。
+         */
+        internal fun parseTitleAndArtistForLyric(
+            source: String,
+            title: String,
+            artist: String = "",
+        ): Pair<String, String> {
+            val rawTitle = decodeHtmlEntities(title)
+            var cleanArtist = if (source == "bilibili") "" else decodeHtmlEntities(artist).split('/', ',', '、').firstOrNull().orEmpty().trim()
+            val bookMatch = BOOK_TITLE_REGEX.find(rawTitle)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (bookMatch.isNotEmpty()) {
+                if (cleanArtist.isEmpty()) {
+                    val beforeBook = rawTitle.substringBefore("《").let { BRACKET_NOISE_REGEX.replace(it, " ") }
+                        .let { BILI_NOISE_REGEX.replace(it, " ") }
+                        .trim(' ', '-', '–', '—', '|', '｜', '/', ':', '：')
+                    if (beforeBook.length in 1..24) cleanArtist = beforeBook
+                }
+                return bookMatch to cleanArtist
+            }
+
+            val stripped = WHITESPACE_REGEX.replace(BRACKET_NOISE_REGEX.replace(rawTitle, " "), " ").trim()
+            val sepParts = TITLE_SEP_REGEX.split(stripped, limit = 2).map { it.trim() }.filter { it.isNotEmpty() }
+            var cleanName = stripped
+            if (sepParts.size == 2) {
+                val left = WHITESPACE_REGEX.replace(BILI_NOISE_REGEX.replace(sepParts[0], " "), " ").trim()
+                val right = WHITESPACE_REGEX.replace(BILI_NOISE_REGEX.replace(sepParts[1], " "), " ").trim()
+                if (left.isNotEmpty() && right.isNotEmpty()) {
+                    if (cleanArtist.isEmpty() && left.length <= 24) {
+                        cleanArtist = left
+                        cleanName = right
+                    } else if (cleanArtist.isNotEmpty() &&
+                        SongMatcher.normalize(left) == SongMatcher.normalize(cleanArtist)
+                    ) {
+                        cleanName = right
+                    } else {
+                        cleanName = left
+                    }
+                } else if (left.isNotEmpty()) {
+                    cleanName = left
+                } else if (right.isNotEmpty()) {
+                    cleanName = right
+                } else {
+                    cleanName = ""
+                }
+            } else {
+                cleanName = WHITESPACE_REGEX.replace(BILI_NOISE_REGEX.replace(stripped, " "), " ").trim()
+            }
+            return cleanName.ifEmpty { cleanTitleForLyric(rawTitle) } to cleanArtist
+        }
+
+        internal fun isLyricTitleMatch(expectedTitle: String, candidateTitle: String): Boolean {
+            val a = SongMatcher.normalize(expectedTitle)
+            val b = SongMatcher.normalize(candidateTitle)
+            if (a.isEmpty() || b.isEmpty()) return false
+            if (a == b) return true
+            if (a.length >= 2 && b.contains(a)) return true
+            if (b.length >= 2 && a.contains(b)) return true
+            return false
+        }
+
+        private fun appendPicParam(url: String, param: String): String {
+            if (url.isEmpty()) return ""
+            return if (url.contains('?')) "$url&$param" else "$url?$param"
         }
     }
 
@@ -235,15 +355,60 @@ internal class DirectMeting(
         else -> lyricNetease(id)
     }
 
-    /** LRCLIB 开源同步歌词兜底（免鉴权、无风控），适用于 B 站/酷我/Audius 或主源无歌词的歌曲。 */
-    fun lyricLrclib(name: String, artist: String = ""): Pair<String, String>? {
-        val cleanName = cleanTitleForLyric(name)
+    /** 网易云免费歌词兜底（无需 VIP，中文曲库最全），按歌名/歌手搜索最佳匹配并拉取同步歌词。 */
+    fun lyricNeteaseFallback(
+        cleanName: String,
+        cleanArtist: String = "",
+        excludeId: String = "",
+    ): Pair<String, String>? {
+        if (cleanName.isBlank()) return null
+        val query = "$cleanName $cleanArtist".trim()
+        val songs = runCatching {
+            searchNetease(query, page = 1, count = 6, filterVip = false)
+        }.getOrDefault(emptyList())
+        if (songs.isEmpty()) return null
+
+        val normArtist = SongMatcher.normalize(cleanArtist)
+        val ranked = songs.mapNotNull { s ->
+            if (excludeId.isNotEmpty() && s.id == excludeId) return@mapNotNull null
+            if (!isLyricTitleMatch(cleanName, s.name)) return@mapNotNull null
+            var score = SongMatcher.scoreCandidate(s, cleanName, cleanArtist, filterJunk = true)
+            if (normArtist.isNotEmpty()) {
+                val candArtist = SongMatcher.normalize(s.artist)
+                if (candArtist.contains(normArtist) || normArtist.contains(candArtist)) {
+                    score += 40
+                }
+            }
+            s to score
+        }.sortedByDescending { it.second }
+
+        var plainCandidate: Pair<String, String>? = null
+        for ((cand, _) in ranked.take(2)) {
+            val pair = runCatching { lyricNetease(cand.id) }.getOrNull() ?: continue
+            if (hasLrcTimestamps(pair.first) || hasLrcTimestamps(pair.second)) {
+                return pair
+            }
+            if (plainCandidate == null && (pair.first.isNotBlank() || pair.second.isNotBlank())) {
+                plainCandidate = pair
+            }
+        }
+        return plainCandidate
+    }
+
+    /** LRCLIB 开源同步歌词兜底（免鉴权、无风控），校验歌名匹配且优先同步歌词。 */
+    fun lyricLrclib(name: String, artist: String = "", source: String = ""): Pair<String, String>? {
+        val (cleanName, cleanArtist) = parseTitleAndArtistForLyric(source, name, artist)
+        return lyricLrclibClean(cleanName, cleanArtist)
+    }
+
+    private fun lyricLrclibClean(cleanName: String, cleanArtist: String): Pair<String, String>? {
         if (cleanName.isEmpty()) return null
         val queries = buildList {
-            val withArtist = "$cleanName ${artist.trim()}".trim()
+            val withArtist = "$cleanName $cleanArtist".trim()
             if (withArtist.isNotEmpty()) add(withArtist)
-            if (artist.isNotBlank() && cleanName != withArtist) add(cleanName)
+            if (cleanArtist.isNotBlank() && cleanName != withArtist) add(cleanName)
         }
+        var plainFallback = ""
         for (q in queries) {
             val raw = runCatching {
                 get(
@@ -253,18 +418,50 @@ internal class DirectMeting(
                 )
             }.getOrNull() ?: continue
             val arr = runCatching { JSONArray(raw) }.getOrNull() ?: continue
-            var plainFallback = ""
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
-                val synced = item.jsonStr("syncedLyrics").trim()
+                val trackName = item.jsonStr("trackName").ifEmpty { item.jsonStr("name") }
+                if (trackName.isNotEmpty() && !isLyricTitleMatch(cleanName, trackName)) continue
+                val synced = cleanLyricText(item.jsonStr("syncedLyrics"))
                 if (synced.isNotEmpty()) return synced to ""
                 if (plainFallback.isEmpty()) {
-                    plainFallback = item.jsonStr("plainLyrics").trim()
+                    plainFallback = cleanLyricText(item.jsonStr("plainLyrics"))
                 }
             }
-            if (plainFallback.isNotEmpty()) return plainFallback to ""
         }
-        return null
+        return if (plainFallback.isNotEmpty()) plainFallback to "" else null
+    }
+
+    /**
+     * 三级跨源歌词兜底链（网易云免费歌词 → LRCLIB）：
+     * 优先返回带时间轴的同步歌词；均无同步歌词时回退纯文本歌词。
+     */
+    fun lyricFallbackChain(
+        source: String,
+        name: String,
+        artist: String = "",
+        excludeId: String = "",
+    ): Pair<String, String>? {
+        val (cleanName, cleanArtist) = parseTitleAndArtistForLyric(source, name, artist)
+        if (cleanName.isEmpty()) return null
+
+        var plainFallback: Pair<String, String>? = null
+        val neteasePair = lyricNeteaseFallback(cleanName, cleanArtist, excludeId = excludeId)
+        if (neteasePair != null) {
+            if (hasLrcTimestamps(neteasePair.first) || hasLrcTimestamps(neteasePair.second)) {
+                return neteasePair
+            }
+            plainFallback = neteasePair
+        }
+
+        val lrclibPair = lyricLrclibClean(cleanName, cleanArtist)
+        if (lrclibPair != null) {
+            if (hasLrcTimestamps(lrclibPair.first) || hasLrcTimestamps(lrclibPair.second)) {
+                return lrclibPair
+            }
+            if (plainFallback == null) plainFallback = lrclibPair
+        }
+        return plainFallback
     }
 
     /** 网易云歌单原始结构，与 api.php?types=playlist 返回对齐。 */
@@ -343,7 +540,7 @@ internal class DirectMeting(
                     urlId = sid,
                     picId = picId,
                     lyricId = sid,
-                    pic = if (picUrl.isNotEmpty()) "$picUrl?param=300y300" else "",
+                    pic = appendPicParam(picUrl, "param=300y300"),
                 )
             )
         }
@@ -377,12 +574,13 @@ internal class DirectMeting(
             },
         )
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        val lrc = root.optJSONObject("lrc")?.jsonStr("lyric").orEmpty()
-        val tlyric = root.optJSONObject("tlyric")?.jsonStr("lyric").orEmpty()
+        val lrc = cleanLyricText(root.optJSONObject("lrc")?.jsonStr("lyric").orEmpty())
+        val tlyric = cleanLyricText(root.optJSONObject("tlyric")?.jsonStr("lyric").orEmpty())
         return if (lrc.isBlank() && tlyric.isBlank()) null else lrc to tlyric
     }
 
     private fun commentsNetease(id: String, page: Int, count: Int): Pair<List<CommentItem>, List<CommentItem>> {
+        if (!DIGITS_REGEX.matches(id.trim())) return emptyList<CommentItem>() to emptyList()
         val raw = neteaseWeapi(
             "https://music.163.com/weapi/v1/resource/comments/R_SO_4_$id",
             JSONObject().apply {
@@ -507,6 +705,8 @@ internal class DirectMeting(
             if (filterVip && item.jsonStr("pay") == "付费") continue
             val mid = item.jsonStr("mid")
             if (mid.isEmpty()) continue
+            val cover = upgradeHttps(item.jsonStr("cover"))
+            val albumMid = QQ_COVER_MID_REGEX.find(cover)?.groupValues?.getOrNull(1).orEmpty()
             out.add(
                 Song(
                     id = mid,
@@ -515,9 +715,9 @@ internal class DirectMeting(
                     album = item.jsonStr("album"),
                     source = "tencent",
                     urlId = mid,
-                    picId = mid,
+                    picId = albumMid,
                     lyricId = mid,
-                    pic = upgradeHttps(item.jsonStr("cover")),
+                    pic = cover,
                 )
             )
         }
@@ -591,7 +791,17 @@ internal class DirectMeting(
         )
         val vkeyData = runCatching { JSONObject(vkeyRaw) }.getOrNull()
             ?.optJSONObject("req_0")?.optJSONObject("data") ?: return ""
-        val sip = vkeyData.optJSONArray("sip")?.optString(0).orEmpty()
+        val sipArr = vkeyData.optJSONArray("sip")
+        var sip = ""
+        if (sipArr != null) {
+            for (i in 0 until sipArr.length()) {
+                val cand = sipArr.optString(i).trim()
+                if (cand.isNotEmpty()) {
+                    sip = cand
+                    break
+                }
+            }
+        }
         val midUrlInfo = vkeyData.optJSONArray("midurlinfo") ?: return ""
         if (sip.isEmpty()) return ""
 
@@ -621,14 +831,26 @@ internal class DirectMeting(
         val end = raw.lastIndexOf('}')
         if (start < 0 || end <= start) return null
         val root = runCatching { JSONObject(raw.substring(start, end + 1)) }.getOrNull() ?: return null
-        val lrc = decodeBase64Utf8(root.jsonStr("lyric"))
-        val trans = decodeBase64Utf8(root.jsonStr("trans"))
+        val lrc = cleanLyricText(decodeBase64Utf8(root.jsonStr("lyric")))
+        val trans = cleanLyricText(decodeBase64Utf8(root.jsonStr("trans")))
         return if (lrc.isBlank() && trans.isBlank()) null else lrc to trans
     }
 
     private fun commentsTencent(id: String, page: Int, count: Int): Pair<List<CommentItem>, List<CommentItem>> {
-        val html = runCatching { get("tencent", "https://y.qq.com/n/yqq/song/$id.html") }.getOrDefault("")
-        val topId = QQ_DATA_ID_REGEX.find(html)?.groupValues?.getOrNull(1)
+        val infoRaw = runCatching {
+            get(
+                source = "tencent",
+                url = "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg",
+                params = mapOf(
+                    "songmid" to id,
+                    "platform" to "yqq",
+                    "format" to "json",
+                ),
+            )
+        }.getOrDefault("")
+        val topId = runCatching { JSONObject(infoRaw) }.getOrNull()
+            ?.optJSONArray("data")?.optJSONObject(0)?.jsonStr("id").orEmpty()
+            .takeIf { DIGITS_REGEX.matches(it) }
             ?: return emptyList<CommentItem>() to emptyList()
         val raw = get(
             source = "tencent",
@@ -877,7 +1099,7 @@ internal class DirectMeting(
             ),
         )
         val content = runCatching { JSONObject(dlRaw) }.getOrNull()?.jsonStr("content").orEmpty()
-        val lrc = decodeBase64Utf8(content)
+        val lrc = cleanLyricText(decodeBase64Utf8(content))
         return if (lrc.isBlank()) null else lrc to ""
     }
 
@@ -1023,8 +1245,8 @@ internal class DirectMeting(
             )
         }.getOrNull() ?: return null
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        val lrc = root.jsonStr("lyric")
-        val tlyric = root.jsonStr("tlyric")
+        val lrc = cleanLyricText(root.jsonStr("lyric"))
+        val tlyric = cleanLyricText(root.jsonStr("tlyric"))
         return if (lrc.isBlank() && tlyric.isBlank()) null else lrc to tlyric
     }
 
@@ -1123,11 +1345,16 @@ internal class DirectMeting(
         val sb = StringBuilder()
         for (i in 0 until arr.length()) {
             val row = arr.optJSONObject(i) ?: continue
-            val sec = row.jsonStr("time").toDoubleOrNull() ?: continue
-            val line = row.jsonStr("lineLyric").trim()
-            val min = (sec / 60.0).toInt()
-            val rem = sec - min * 60.0
-            sb.append("[%02d:%05.2f]%s\n".format(Locale.US, min, rem, line))
+            val timeRaw = row.jsonStr("time").trim()
+            if (timeRaw.isEmpty()) continue
+            val sec = timeRaw.toDoubleOrNull() ?: continue
+            if (!sec.isFinite() || sec < 0.0) continue
+            val line = cleanLyricText(row.jsonStr("lineLyric")).replace('\n', ' ').trim()
+            if (line.isEmpty()) continue
+            val totalCentis = kotlin.math.round(sec * 100.0).toLong()
+            val min = totalCentis / 6000L
+            val remSec = (totalCentis % 6000L) / 100.0
+            sb.append("[%02d:%05.2f]%s\n".format(Locale.US, min, remSec, line))
         }
         val lrc = sb.toString().trim()
         return if (lrc.isEmpty()) null else lrc to ""

@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
@@ -26,6 +28,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -48,6 +51,7 @@ import com.mkonline.player.AppContainer
 import com.mkonline.player.data.CommentItem
 import com.mkonline.player.ui.components.EmptyHint
 import com.mkonline.player.ui.components.LoadingBox
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** 歌曲评论页：对齐 Web 端 hot_comment / comment 两段。 */
@@ -61,38 +65,48 @@ fun CommentsScreen(
     onBack: () -> Unit,
 ) {
     val api = container.api
+    val pm = container.playerManager
     val settings by container.prefs.settings.collectAsState()
     val scope = rememberCoroutineScope()
 
-    val hot = remember { mutableStateListOf<CommentItem>() }
-    val normal = remember { mutableStateListOf<CommentItem>() }
-    var page by remember { mutableStateOf(1) }
-    var hasMore by remember { mutableStateOf(true) }
-    var loading by remember { mutableStateOf(false) }
-    var refreshing by remember { mutableStateOf(false) }
+    val hot = remember(source, id) { mutableStateListOf<CommentItem>() }
+    val normal = remember(source, id) { mutableStateListOf<CommentItem>() }
+    var page by remember(source, id) { mutableStateOf(1) }
+    var hasMore by remember(source, id) { mutableStateOf(true) }
+    var loading by remember(source, id) { mutableStateOf(false) }
+    var refreshing by remember(source, id) { mutableStateOf(false) }
+    var loadMoreFailed by remember(source, id) { mutableStateOf(false) }
     var hotOnly by remember { mutableStateOf(settings.hotCommentsOnly) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember(source, id) { mutableStateOf<String?>(null) }
 
     fun load(reset: Boolean) {
         if (loading) return
         loading = true
         if (reset) refreshing = true
+        loadMoreFailed = false
         error = null
-        if (reset) {
-            page = 1
-            hasMore = true
-            hot.clear()
-            normal.clear()
-        }
+        val targetPage = if (reset) 1 else page
         scope.launch {
             try {
-                val (h, n) = api.comments(id = id, source = source, page = page, count = 50)
-                if (page == 1) hot.addAll(h)
+                val (h, n) = api.comments(id = id, source = source, page = targetPage, count = 50)
+                if (reset) {
+                    hot.clear()
+                    normal.clear()
+                }
+                if (targetPage == 1) hot.addAll(h)
                 normal.addAll(n)
                 hasMore = n.size >= 50
-                page += 1
+                page = targetPage + 1
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                error = e.message ?: "评论加载失败"
+                val msg = e.message ?: "评论加载失败"
+                if (hot.isEmpty() && normal.isEmpty()) {
+                    error = msg
+                } else {
+                    if (!reset) loadMoreFailed = true
+                    pm.toast(msg)
+                }
             } finally {
                 loading = false
                 refreshing = false
@@ -100,7 +114,7 @@ fun CommentsScreen(
         }
     }
 
-    LaunchedEffect(Unit) { load(true) }
+    LaunchedEffect(source, id) { load(true) }
 
     Scaffold(
         topBar = {
@@ -124,12 +138,12 @@ fun CommentsScreen(
         val listState = rememberLazyListState()
 
         // 滚到底部自动加载下一页
-        val shouldLoadMore by remember {
+        val shouldLoadMore by remember(source, id, listState) {
             derivedStateOf {
                 val info = listState.layoutInfo
                 val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-                hasMore && !loading && normal.isNotEmpty() &&
-                    last >= (hot.size + normal.size + 1) - 2
+                !hotOnly && hasMore && !loading && !loadMoreFailed && normal.isNotEmpty() &&
+                    info.totalItemsCount > 0 && last >= info.totalItemsCount - 3
             }
         }
         LaunchedEffect(shouldLoadMore) {
@@ -139,33 +153,54 @@ fun CommentsScreen(
         Box(Modifier.fillMaxSize().padding(padding)) {
             if (loading && hot.isEmpty() && normal.isEmpty()) {
                 LoadingBox(true)
-            } else if (error != null && hot.isEmpty() && normal.isEmpty()) {
-                EmptyHint(error!!)
             } else {
                 PullToRefreshBox(
                     isRefreshing = refreshing,
                     onRefresh = { load(true) },
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                    if (hot.isNotEmpty()) {
-                        item { SectionHeader("热门评论") }
-                        items(hot) { CommentRow(it) }
-                        item { HorizontalDivider() }
-                    }
-                    if (!hotOnly) {
-                        item { SectionHeader("全部评论") }
-                        items(normal) { CommentRow(it) }
-                        if (loading) {
-                            item { LoadingBox(true) }
+                    val isEmptyView = if (hotOnly) hot.isEmpty() else (hot.isEmpty() && normal.isEmpty())
+                    if (error != null && hot.isEmpty() && normal.isEmpty()) {
+                        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                            EmptyHint(error!!)
                         }
-                        if (!hasMore && normal.isNotEmpty()) {
-                            item { EmptyHint("没有更多了") }
+                    } else if (isEmptyView) {
+                        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                            EmptyHint(if (hotOnly) "暂无热门评论" else "暂无评论")
                         }
-                    }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            if (hot.isNotEmpty()) {
+                                item { SectionHeader("热门评论") }
+                                items(hot) { CommentRow(it) }
+                                item { HorizontalDivider() }
+                            }
+                            if (!hotOnly) {
+                                item { SectionHeader("全部评论") }
+                                items(normal) { CommentRow(it) }
+                                if (loading) {
+                                    item { LoadingBox(true) }
+                                }
+                                if (loadMoreFailed && hasMore && !loading) {
+                                    item {
+                                        Row(
+                                            Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                        ) {
+                                            TextButton(onClick = { load(false) }) {
+                                                Text("加载更多失败，点击重试")
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!hasMore && normal.isNotEmpty()) {
+                                    item { EmptyHint("没有更多了") }
+                                }
+                            }
+                        }
                     }
                 }
             }

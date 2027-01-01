@@ -15,11 +15,14 @@ import androidx.media3.session.SessionToken
 import com.mkonline.player.MainActivity
 import com.mkonline.player.R
 import com.mkonline.player.playback.PlaybackService
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 4x1 桌面部件：封面 + 歌名/歌手 + 上一首/播放暂停/下一首。
@@ -45,14 +48,26 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         private const val K_PLAYING = "playing"
         private const val K_POS = "pos"
         private const val K_DUR = "dur"
+        private const val MAX_ART_PX = 192
+        private const val MAX_ART_BYTES = 4 * 1024 * 1024
+
+        private val renderExecutor = Executors.newSingleThreadExecutor()
+        private val renderSeq = AtomicLong(0L)
 
         /** 封面 bitmap 内存缓存：避免每次状态推送都重下。 */
-        private val bmpCache = java.util.Collections.synchronizedMap(
-            object : LinkedHashMap<String, android.graphics.Bitmap>(16, 0.75f, true) {
-                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, android.graphics.Bitmap>?) =
-                    size > 16
+        private val bmpCache = LinkedHashMap<String, android.graphics.Bitmap>(16, 0.75f, true)
+
+        private fun getCachedBitmap(key: String): android.graphics.Bitmap? = synchronized(bmpCache) {
+            bmpCache[key]
+        }
+
+        private fun putCachedBitmap(key: String, bmp: android.graphics.Bitmap) = synchronized(bmpCache) {
+            bmpCache[key] = bmp
+            while (bmpCache.size > 16) {
+                val eldest = bmpCache.keys.firstOrNull() ?: break
+                bmpCache.remove(eldest)
             }
-        )
+        }
 
         /** 播放服务主动推送当前状态，写盘 + 刷新所有挂件。 */
         fun updateFromService(context: Context, title: String, artist: String, art: String, playing: Boolean, posMs: Long = 0L, durMs: Long = 0L) {
@@ -68,30 +83,50 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             renderAll(appContext)
         }
 
-        /** 从缓存状态渲染所有挂件（封面 bitmap 按需后台下载）。 */
+        /** 仅把挂件状态更新为暂停，保留上次曲目标题与封面。 */
+        fun setPlayingStopped(context: Context) {
+            val appContext = context.applicationContext
+            appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(K_PLAYING, false)
+                .apply()
+            renderAll(appContext)
+        }
+
+        /** 从缓存状态渲染所有挂件（单线程顺序执行 + 代际号去重，封面下采样防 Binder 超限）。 */
         fun renderAll(context: Context) {
-            val mgr = AppWidgetManager.getInstance(context) ?: return
-            val ids = mgr.getAppWidgetIds(ComponentName(context, PlayerWidgetProvider::class.java))
+            val appContext = context.applicationContext
+            val mgr = AppWidgetManager.getInstance(appContext) ?: return
+            val ids = mgr.getAppWidgetIds(ComponentName(appContext, PlayerWidgetProvider::class.java))
             if (ids.isEmpty()) return
-            val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val sp = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val title = sp.getString(K_TITLE, "") ?: ""
             val artist = sp.getString(K_ARTIST, "") ?: ""
             val art = sp.getString(K_ART, "") ?: ""
             val playing = sp.getBoolean(K_PLAYING, false)
             val posMs = sp.getLong(K_POS, 0L)
             val durMs = sp.getLong(K_DUR, 0L)
+            val seq = renderSeq.incrementAndGet()
 
-            // 后台线程下载封面 bitmap；内存命中不重复下载，下载失败保留旧封面
-            Thread {
-                val bmp = if (art.isNotEmpty()) {
-                    bmpCache[art] ?: runCatching { loadBitmap(art) }.getOrNull()?.also { bmpCache[art] = it }
-                } else null
-                // 下载失败时用上次缓存封面兜底，避免封面闪退为占位图标
-                val finalBmp = bmp ?: bmpCache.values.lastOrNull()
-                ids.forEach { id ->
-                    mgr.updateAppWidget(id, buildView(context, id, title, artist, playing, posMs, durMs, finalBmp))
+            renderExecutor.execute {
+                if (renderSeq.get() != seq) return@execute
+                val cachedBmp = if (art.isNotEmpty()) getCachedBitmap(art) else null
+                // 封面未命中缓存时先立刻刷文字与播放态，避免网络下载期间按钮状态卡顿
+                if (art.isEmpty() || cachedBmp != null) {
+                    ids.forEach { id ->
+                        mgr.updateAppWidget(id, buildView(appContext, id, title, artist, playing, posMs, durMs, cachedBmp))
+                    }
+                    return@execute
                 }
-            }.start()
+                ids.forEach { id ->
+                    mgr.updateAppWidget(id, buildView(appContext, id, title, artist, playing, posMs, durMs, null))
+                }
+                val loadedBmp = runCatching { loadBitmap(art) }.getOrNull()?.also { putCachedBitmap(art, it) }
+                if (loadedBmp != null && renderSeq.get() == seq) {
+                    ids.forEach { id ->
+                        mgr.updateAppWidget(id, buildView(appContext, id, title, artist, playing, posMs, durMs, loadedBmp))
+                    }
+                }
+            }
         }
 
         private fun buildView(
@@ -141,7 +176,28 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             conn.readTimeout = 8000
             conn.instanceFollowRedirects = true
             return try {
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                val bytes = conn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_ART_BYTES) return null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                var sample = 1
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                if (maxDim > MAX_ART_PX) {
+                    while (maxDim / (sample * 2) >= MAX_ART_PX) sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             } finally {
                 conn.disconnect()
             }
@@ -182,8 +238,20 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                                     if (c.playbackState == androidx.media3.common.Player.STATE_IDLE && c.mediaItemCount > 0) c.prepare()
                                     c.play()
                                 }
-                                1 -> c.seekToPreviousMediaItem()
-                                2 -> c.seekToNextMediaItem()
+                                1 -> if (c.mediaItemCount > 0) {
+                                    c.seekToPreviousMediaItem()
+                                    if (c.playbackState == androidx.media3.common.Player.STATE_IDLE) {
+                                        c.prepare()
+                                        c.play()
+                                    }
+                                }
+                                2 -> if (c.mediaItemCount > 0) {
+                                    c.seekToNextMediaItem()
+                                    if (c.playbackState == androidx.media3.common.Player.STATE_IDLE) {
+                                        c.prepare()
+                                        c.play()
+                                    }
+                                }
                             }
                             c.release()
                         }

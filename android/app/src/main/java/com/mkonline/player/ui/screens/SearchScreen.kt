@@ -19,11 +19,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -112,7 +114,9 @@ fun SearchScreen(
     var loading by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(SearchHolder.searched) }
     var hasMore by remember { mutableStateOf(SearchHolder.hasMore) }
+    var loadMoreFailed by remember { mutableStateOf(false) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
+    var searchSeq by remember { mutableIntStateOf(0) }
     val (actionSong, setActionSong) = rememberSongActions()
 
     fun doSearch(reset: Boolean) {
@@ -127,13 +131,15 @@ fun SearchScreen(
             SearchHolder.searched = false
             searched = false
             hasMore = false
+            loadMoreFailed = false
         } else if (loading) {
             return
         }
+        loadMoreFailed = false
         loading = true
         SearchHolder.loading = true
-        lateinit var currentJob: Job
-        currentJob = scope.launch {
+        val seq = ++searchSeq
+        searchJob = scope.launch {
             if (reset) listState.scrollToItem(0)
             val page = SearchHolder.page
             try {
@@ -145,31 +151,35 @@ fun SearchScreen(
                     filterVip = settings.filterVip,
                     filterJunk = settings.filterJunk,
                 )
+                if (searchSeq != seq) return@launch
                 results.addAll(list)
                 SearchHolder.hasMore = SearchHolder.source != "all" && list.size >= 20
                 SearchHolder.page = page + 1
                 SearchHolder.searched = true
                 searched = true
                 hasMore = SearchHolder.hasMore
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                pm.toast(e.message ?: "搜索失败")
+                if (searchSeq == seq) {
+                    if (!reset) loadMoreFailed = true
+                    pm.toast(e.message ?: "搜索失败")
+                }
             } finally {
-                if (searchJob == currentJob) {
+                if (searchSeq == seq) {
                     loading = false
                     SearchHolder.loading = false
                 }
             }
         }
-        searchJob = currentJob
     }
 
-    // 滚到接近底部自动加载下一页
+    // 滚到接近底部自动加载下一页（分页失败后暂停自动重试，交由底部手动重试按钮触发）
     val shouldLoadMore by remember {
         derivedStateOf {
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            hasMore && !loading && results.isNotEmpty() && last >= results.size - 3
+            hasMore && !loading && !loadMoreFailed && results.isNotEmpty() && last >= results.size - 3
         }
     }
     LaunchedEffect(shouldLoadMore) {
@@ -253,6 +263,18 @@ fun SearchScreen(
                 }
                 if (loading && results.isNotEmpty()) {
                     item { LoadingBox(true) }
+                }
+                if (loadMoreFailed && hasMore && !loading) {
+                    item {
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            TextButton(onClick = { doSearch(false) }) {
+                                Text("加载更多失败，点击重试")
+                            }
+                        }
+                    }
                 }
                 if (!hasMore && results.isNotEmpty()) {
                     item { EmptyHint("没有更多了") }

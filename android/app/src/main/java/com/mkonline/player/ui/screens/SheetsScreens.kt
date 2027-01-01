@@ -16,7 +16,9 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -58,6 +60,7 @@ import com.mkonline.player.ui.components.SongActionDialog
 import com.mkonline.player.ui.components.SongRow
 import com.mkonline.player.ui.components.rememberSongActions
 import com.mkonline.player.util.Downloads
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** 歌单详情完整缓存（含歌曲列表，进程级，不持久化）。 */
@@ -170,8 +173,11 @@ private fun SheetCard(
         try {
             val sheet = api.playlist(meta.id)
             com.mkonline.player.data.SheetCache.put(sheet.id, sheet.name, sheet.cover)
+            FullSheetCache.put(sheet)
             name = sheet.name
             cover = sheet.cover
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // 加载失败静默，保持占位图标
         } finally {
@@ -227,6 +233,7 @@ fun SheetDetailScreen(
     container: AppContainer,
     id: String,
     onBack: () -> Unit,
+    onOpenComments: (Song) -> Unit = {},
 ) {
     val api = container.api
     val pm = container.playerManager
@@ -242,14 +249,20 @@ fun SheetDetailScreen(
         if (force) refreshing = true else loading = true
         error = null
         scope.launch {
-            runCatching { api.playlist(id) }
-                .onSuccess {
-                    FullSheetCache.put(it)
-                    sheet = it
-                }
-                .onFailure { error = it.message ?: "无法获取歌单信息" }
-            loading = false
-            refreshing = false
+            try {
+                val loadedSheet = api.playlist(id)
+                com.mkonline.player.data.SheetCache.put(loadedSheet.id, loadedSheet.name, loadedSheet.cover)
+                FullSheetCache.put(loadedSheet)
+                sheet = loadedSheet
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "无法获取歌单信息"
+                if (sheet == null) error = msg else pm.toast(msg)
+            } finally {
+                loading = false
+                refreshing = false
+            }
         }
     }
 
@@ -284,9 +297,13 @@ fun SheetDetailScreen(
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
             when {
-                loading -> LoadingBox(true)
-                error != null -> EmptyHint(error!!)
-                sheet == null -> EmptyHint("歌单为空")
+                loading && sheet == null -> LoadingBox(true)
+                error != null && sheet == null -> Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    EmptyHint(error!!)
+                }
+                sheet == null -> Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    EmptyHint("歌单为空")
+                }
                 else -> SheetDetailContent(
                     sheet = sheet!!,
                     pm = pm,
@@ -300,7 +317,7 @@ fun SheetDetailScreen(
         song = actionSong,
         onDismiss = { setActionSong(null) },
         onPlayNext = { pm.insertNext(it); pm.toast("已加入下一首播放") },
-        onComments = { /* 歌单详情不直接进评论，留给播放页 */ },
+        onComments = onOpenComments,
         onDownload = { s ->
             scope.launch { pm.toast(Downloads.start(context, container.api, s)) }
         },

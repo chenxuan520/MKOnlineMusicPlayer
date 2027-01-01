@@ -809,7 +809,12 @@ body {
     width: 100%;
     top: 0;
     bottom: 0;
-    overflow: hidden;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: none;
+}
+#lyric::-webkit-scrollbar {
+    display: none;
 }
 #lyric>li {
     word-break: keep-all;

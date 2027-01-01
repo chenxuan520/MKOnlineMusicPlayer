@@ -31,7 +31,7 @@ import kotlinx.coroutines.launch
 sealed interface LyricState {
     data object Idle : LyricState
     data object Loading : LyricState
-    data class Ready(val lines: List<LyricLine>) : LyricState
+    data class Ready(val lines: List<LyricLine>, val isSynced: Boolean = true) : LyricState
     data object Empty : LyricState
 }
 
@@ -91,18 +91,31 @@ class PlayerManager(
 
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            val idx = controller?.currentMediaItemIndex ?: -1
+            val c = controller ?: return
+            val idx = c.currentMediaItemIndex
             currentIndex.value = idx
             val song = queue.getOrNull(idx)
             currentSong.value = song
+            if (idx >= 0) persistQueue(idx)
             if (song != null && reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
-                onSongStart(song)
+                val recordHistory = c.playWhenReady || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                onSongStart(song, recordHistory = recordHistory)
             }
         }
 
         override fun onIsPlayingChanged(playing: Boolean) {
             isPlaying.value = playing
-            if (playing) failStreak = 0
+            if (playing) {
+                failStreak = 0
+                // 冷启动恢复队列后首次点击播放，补记一条播放历史
+                currentSong.value?.let { s ->
+                    if (lastHistoryKey != s.key) {
+                        lastHistoryKey = s.key
+                        prefs.addHistory(s)
+                    }
+                }
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -119,6 +132,8 @@ class PlayerManager(
         }
     }
 
+    private var lastHistoryKey: String = ""
+
     // ---------- 队列恢复 ----------
 
     private fun restoreQueue(c: MediaController) {
@@ -127,75 +142,97 @@ class PlayerManager(
         queue.clear()
         queue.addAll(saved)
         queueState.value = queue.toList()
-        c.setMediaItems(saved.map(::toMediaItem), index, 0L)
-        currentIndex.value = index
-        currentSong.value = saved.getOrNull(index)
-        currentPic.value = saved.getOrNull(index)?.pic.orEmpty()
-        // 只恢复界面，不 prepare，避免无谓抓直链
+        // 若 PlaybackService 冷启动已恢复同队列且正在播放，不覆盖当前播放进度
+        val alreadyLoaded = c.mediaItemCount == saved.size &&
+            saved.indices.all { c.getMediaItemAt(it).mediaId == saved[it].key }
+        val activeIdx = if (alreadyLoaded) {
+            c.currentMediaItemIndex.coerceIn(0, saved.lastIndex)
+        } else {
+            c.setMediaItems(saved.map(::toMediaItem), index, 0L)
+            index
+        }
+        currentIndex.value = activeIdx
+        val song = saved.getOrNull(activeIdx)
+        currentSong.value = song
+        currentPic.value = song?.pic.orEmpty()
+        isPlaying.value = c.isPlaying
+        if (song != null) {
+            loadLyric(song)
+            refreshFavorite(song)
+        }
     }
 
-    private fun persistQueue() {
-        prefs.saveQueue(queue, (controller?.currentMediaItemIndex ?: 0).coerceAtLeast(0))
+    private fun persistQueue(index: Int = (controller?.currentMediaItemIndex ?: currentIndex.value)) {
+        prefs.saveQueue(queue, index.coerceAtLeast(0))
     }
 
     // ---------- 播放操作 ----------
 
-    private fun toMediaItem(song: Song): MediaItem {
-        val uri = Uri.Builder()
-            .scheme("mk")
-            .authority(song.source)
-            .appendPath(song.id.ifEmpty { song.urlId })
-            .apply {
-                if (song.name.isNotEmpty()) appendQueryParameter("name", song.name)
-                if (song.artist.isNotEmpty()) appendQueryParameter("artist", song.artist)
-            }
-            .build()
-        return MediaItem.Builder()
-            .setMediaId(song.key)
-            .setUri(uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(song.name)
-                    .setArtist(song.artist)
-                    .setAlbumTitle(song.album)
-                    .setArtworkUri(song.pic.takeIf { it.isNotEmpty() }?.let(Uri::parse))
-                    .build()
-            )
-            .build()
+    private fun toMediaItem(song: Song): MediaItem = buildMediaItem(song)
+
+    companion object {
+        fun buildMediaItem(song: Song): MediaItem {
+            val uri = Uri.Builder()
+                .scheme("mk")
+                .authority(song.source)
+                .appendPath(song.urlId.ifEmpty { song.id })
+                .apply {
+                    if (song.name.isNotEmpty()) appendQueryParameter("name", song.name)
+                    if (song.artist.isNotEmpty()) appendQueryParameter("artist", song.artist)
+                }
+                .build()
+            return MediaItem.Builder()
+                .setMediaId(song.key)
+                .setUri(uri)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(song.name)
+                        .setArtist(song.artist)
+                        .setAlbumTitle(song.album)
+                        .setArtworkUri(song.pic.takeIf { it.isNotEmpty() }?.let(Uri::parse))
+                        .build()
+                )
+                .build()
+        }
     }
 
     /** 用整份列表替换队列并从 startIndex 播放。 */
     fun playAll(songs: List<Song>, startIndex: Int = 0) {
         val c = controller ?: return
         if (songs.isEmpty()) return
+        failStreak = 0
+        val idx = startIndex.coerceIn(0, songs.size - 1)
         queue.clear()
         queue.addAll(songs)
         queueState.value = queue.toList()
-        c.setMediaItems(songs.map(::toMediaItem), startIndex.coerceIn(0, songs.size - 1), 0L)
+        c.setMediaItems(songs.map(::toMediaItem), idx, 0L)
         c.prepare()
         c.play()
-        persistQueue()
+        persistQueue(idx)
     }
 
     /** 播放单首：若已在队列则直接切过去，否则插到当前之后立即播放。 */
     fun playSong(song: Song) {
         val idx = queue.indexOfFirst { it.key == song.key }
-        if (idx >= 0) playAt(idx) else {
+        if (idx >= 0) {
+            playAt(idx)
+        } else {
             val wasEmpty = queue.isEmpty()
-            insertNext(song)
+            val pos = insertNext(song)
             // insertNext 在队列从空变非空时已自动 playAt(0)，避免重复调用
-            if (!wasEmpty) playAt(currentIndex.value + 1)
+            if (!wasEmpty && pos >= 0) playAt(pos)
         }
     }
 
-    fun insertNext(song: Song) {
-        val c = controller ?: return
-        val pos = if (queue.isEmpty()) 0 else (currentIndex.value + 1).coerceAtMost(queue.size)
+    fun insertNext(song: Song): Int {
+        val c = controller ?: return -1
+        val pos = if (queue.isEmpty()) 0 else (currentIndex.value + 1).coerceIn(0, queue.size)
         queue.add(pos, song)
         c.addMediaItem(pos, toMediaItem(song))
         queueState.value = queue.toList()
         persistQueue()
         if (queue.size == 1) playAt(0)
+        return pos
     }
 
     fun removeAt(index: Int) {
@@ -204,37 +241,79 @@ class PlayerManager(
         queue.removeAt(index)
         c.removeMediaItem(index)
         queueState.value = queue.toList()
-        persistQueue()
+        if (queue.isEmpty()) {
+            lyricJob.cancel()
+            favoriteJob.cancel()
+            currentSong.value = null
+            currentIndex.value = -1
+            currentPic.value = ""
+            currentFavorite.value = false
+            lyricState.value = LyricState.Idle
+            prefs.saveQueue(emptyList(), 0)
+        } else {
+            val newIdx = c.currentMediaItemIndex.coerceIn(0, queue.lastIndex)
+            currentIndex.value = newIdx
+            currentSong.value = queue.getOrNull(newIdx)
+            persistQueue(newIdx)
+        }
     }
 
     fun clearQueue() {
+        lyricJob.cancel()
+        favoriteJob.cancel()
         controller?.clearMediaItems()
         queue.clear()
         queueState.value = emptyList()
         currentSong.value = null
         currentIndex.value = -1
+        currentPic.value = ""
+        currentFavorite.value = false
+        lyricState.value = LyricState.Idle
+        failStreak = 0
+        lastHistoryKey = ""
         prefs.saveQueue(emptyList(), 0)
     }
 
     fun playAt(index: Int) {
         val c = controller ?: return
         if (index !in queue.indices) return
+        failStreak = 0
         c.seekTo(index, 0L)
         c.prepare()
         c.play()
-        persistQueue()
+        persistQueue(index)
     }
 
     fun toggle() {
         val c = controller ?: return
+        failStreak = 0
         if (c.isPlaying) c.pause() else {
             if (c.playbackState == Player.STATE_IDLE && c.mediaItemCount > 0) c.prepare()
             c.play()
         }
     }
 
-    fun next() = controller?.seekToNextMediaItem()
-    fun prev() = controller?.seekToPreviousMediaItem()
+    fun next() {
+        val c = controller ?: return
+        if (c.mediaItemCount == 0) return
+        failStreak = 0
+        c.seekToNextMediaItem()
+        if (c.playbackState == Player.STATE_IDLE) {
+            c.prepare()
+            c.play()
+        }
+    }
+
+    fun prev() {
+        val c = controller ?: return
+        if (c.mediaItemCount == 0) return
+        failStreak = 0
+        c.seekToPreviousMediaItem()
+        if (c.playbackState == Player.STATE_IDLE) {
+            c.prepare()
+            c.play()
+        }
+    }
     fun seekTo(ms: Long) = controller?.seekTo(ms)
 
     fun positionMs(): Long = controller?.currentPosition ?: 0L
@@ -267,9 +346,12 @@ class PlayerManager(
 
     // ---------- 切歌后的联动 ----------
 
-    private fun onSongStart(song: Song) {
+    private fun onSongStart(song: Song, recordHistory: Boolean = true) {
         currentPic.value = song.pic
-        prefs.addHistory(song)
+        if (recordHistory) {
+            lastHistoryKey = song.key
+            prefs.addHistory(song)
+        }
         loadLyric(song)
         refreshFavorite(song)
         if (song.pic.isEmpty()) {
@@ -300,18 +382,22 @@ class PlayerManager(
         }
     }
 
-    private fun loadLyric(song: Song) {
+    private fun loadLyric(song: Song, forceRefresh: Boolean = false) {
         lyricJob.cancel()
         lyricState.value = LyricState.Loading
         lyricJob = scope.launch {
-            val pair = api.lyric(song)
+            val pair = api.lyric(song, forceRefresh = forceRefresh)
             if (currentSong.value?.key != song.key) return@launch
-            val lines = LrcParser.parse(pair?.first, pair?.second)
-            lyricState.value = if (lines.isEmpty()) LyricState.Empty else LyricState.Ready(lines)
+            val parsed = LrcParser.parseResult(pair?.first, pair?.second)
+            lyricState.value = if (parsed.lines.isEmpty()) {
+                LyricState.Empty
+            } else {
+                LyricState.Ready(parsed.lines, parsed.isSynced)
+            }
         }
     }
 
-    fun reloadLyric() = currentSong.value?.let(::loadLyric)
+    fun reloadLyric() = currentSong.value?.let { loadLyric(it, forceRefresh = true) }
 
     // ---------- 收藏 ----------
 

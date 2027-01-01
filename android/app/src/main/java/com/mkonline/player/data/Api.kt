@@ -20,11 +20,12 @@ import java.util.concurrent.TimeUnit
 
 class ApiException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-/** 解析出的可播放音频流（含 B 站等音源所需的自定义请求头，如 Referer）。 */
+/** 解析出的可播放音频流（含 B 站等音源所需的自定义请求头，如 Referer，以及自动换源后的实际曲目）。 */
 data class ResolvedStream(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
     val resolvedSource: String = "",
+    val fallbackSong: Song? = null,
 )
 
 /**
@@ -87,8 +88,58 @@ class Api(private val prefs: Prefs) {
         gdApiUrl = { settings().gdApiUrl },
     )
 
-    /** 串行化服务端 collections.json / removed.json 写操作，避免 api.php 无文件锁时并发写覆盖。 */
+    /** 串行化服务端 collections.json / removed.json 写操作，避免并发写覆盖。 */
     private val serverWriteMutex = Mutex()
+
+    private data class CachedStream(
+        val stream: ResolvedStream,
+        val expiresAtMs: Long,
+    )
+
+    private val streamCacheLock = Any()
+    private val resolvedStreamCache = object : LinkedHashMap<String, CachedStream>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedStream>?) =
+            size > 64
+    }
+
+    private fun streamCacheKey(source: String, id: String): String {
+        val s = settings()
+        val modeTag = if (s.appMode == AppMode.DIRECT) "direct" else "server:${s.serverUrl.trim()}"
+        return "$modeTag|${s.autoFallbackSource}|$source:$id"
+    }
+
+    fun getCachedResolvedStream(source: String, id: String): ResolvedStream? {
+        val key = streamCacheKey(source, id)
+        val now = System.currentTimeMillis()
+        synchronized(streamCacheLock) {
+            val hit = resolvedStreamCache[key] ?: return null
+            if (hit.expiresAtMs > now) return hit.stream
+            resolvedStreamCache.remove(key)
+            return null
+        }
+    }
+
+    private fun putCachedResolvedStream(source: String, id: String, stream: ResolvedStream) {
+        val key = streamCacheKey(source, id)
+        val ttlMs = 8L * 60L * 1000L
+        synchronized(streamCacheLock) {
+            resolvedStreamCache[key] = CachedStream(stream, System.currentTimeMillis() + ttlMs)
+        }
+    }
+
+    fun invalidateResolvedStream(source: String, id: String) {
+        val suffix = "|$source:$id"
+        synchronized(streamCacheLock) {
+            val it = resolvedStreamCache.keys.iterator()
+            while (it.hasNext()) {
+                if (it.next().endsWith(suffix)) it.remove()
+            }
+        }
+    }
+
+    fun clearResolvedStreamCache() {
+        synchronized(streamCacheLock) { resolvedStreamCache.clear() }
+    }
 
     // ---------- 地址规范化 ----------
 
@@ -412,6 +463,8 @@ class Api(private val prefs: Prefs) {
         name: String = "",
         artist: String = "",
     ): ResolvedStream? {
+        getCachedResolvedStream(source, id)?.let { return it }
+
         val rawPrimary = runCatching { rawUrlBlocking(source, id) }.getOrDefault("")
         var primary = rawPrimary
         var isNeteaseOuterFallback = false
@@ -425,22 +478,32 @@ class Api(private val prefs: Prefs) {
         }
 
         if (primary.isNotEmpty() && !isNeteaseOuterFallback) {
-            return ResolvedStream(primary, streamHeadersFor(source, primary), source)
+            return ResolvedStream(primary, streamHeadersFor(source, primary), source).also {
+                putCachedResolvedStream(source, id, it)
+            }
         }
         if (isNeteaseOuterFallback) {
             val hdr = streamHeadersFor(source, primary)
             if (!settings().autoFallbackSource || name.isBlank() || probeUrlBlocking(primary, hdr)) {
-                return ResolvedStream(primary, hdr, source)
+                return ResolvedStream(primary, hdr, source).also {
+                    putCachedResolvedStream(source, id, it)
+                }
             }
         }
 
         if (settings().autoFallbackSource && name.isNotBlank()) {
             val fallback = tryFallbackStreamBlocking(source, name, artist)
-            if (fallback != null) return fallback
+            if (fallback != null) {
+                putCachedResolvedStream(source, id, fallback)
+                return fallback
+            }
         }
 
         return if (primary.isNotEmpty()) {
-            ResolvedStream(primary, streamHeadersFor(source, primary), source)
+            ResolvedStream(primary, streamHeadersFor(source, primary), source).also {
+                // 探活已失败的网易云 outer 外链不再缓存，避免 8 分钟内重复命中已知死链
+                if (!isNeteaseOuterFallback) putCachedResolvedStream(source, id, it)
+            }
         } else {
             null
         }
@@ -478,7 +541,7 @@ class Api(private val prefs: Prefs) {
                 if (candUrl.isEmpty()) continue
                 val headers = streamHeadersFor(candSource, candUrl)
                 if (probeUrlBlocking(candUrl, headers)) {
-                    return ResolvedStream(candUrl, headers, candSource)
+                    return ResolvedStream(candUrl, headers, candSource, fallbackSong = cand)
                 }
             }
         }
@@ -514,7 +577,7 @@ class Api(private val prefs: Prefs) {
 
     suspend fun songUrl(song: Song): String {
         if (song.url.isNotEmpty()) return song.url
-        return withContext(Dispatchers.IO) { songUrlBlocking(song.source, song.id.ifEmpty { song.urlId }) }
+        return withContext(Dispatchers.IO) { songUrlBlocking(song.source, song.urlId.ifEmpty { song.id }) }
     }
 
     suspend fun resolvePlayableStream(song: Song): ResolvedStream? {
@@ -522,7 +585,7 @@ class Api(private val prefs: Prefs) {
             return ResolvedStream(song.url, streamHeadersFor(song.source, song.url), song.source)
         }
         return withContext(Dispatchers.IO) {
-            resolvePlayableStreamBlocking(song.source, song.id.ifEmpty { song.urlId }, song.name, song.artist)
+            resolvePlayableStreamBlocking(song.source, song.urlId.ifEmpty { song.id }, song.name, song.artist)
         }
     }
 
@@ -531,7 +594,7 @@ class Api(private val prefs: Prefs) {
      * Range GET 验证可达（跟随重定向），避免“API 返回了链接但实际 403/404”的误报。
      */
     suspend fun probePlayable(song: Song): Boolean = withContext(Dispatchers.IO) {
-        val url = songUrlBlocking(song.source, song.id.ifEmpty { song.urlId })
+        val url = songUrlBlocking(song.source, song.urlId.ifEmpty { song.id })
         if (url.isEmpty()) return@withContext false
         probeUrlBlocking(url, streamHeadersFor(song.source, url))
     }
@@ -558,28 +621,66 @@ class Api(private val prefs: Prefs) {
     // ---------- 歌词 ----------
 
     /** @return lyric 原文与翻译；两者皆空返回 null。 */
-    suspend fun lyric(song: Song): Pair<String, String>? {
+    suspend fun lyric(song: Song, forceRefresh: Boolean = false): Pair<String, String>? {
         val id = song.lyricId.ifEmpty { song.id }
         if (id.isEmpty() && song.name.isBlank()) return null
         return withContext(Dispatchers.IO) {
             runCatching {
                 if (isDirect) {
-                    val primary = if (id.isNotEmpty()) direct.lyric(song.source, id) else null
-                    primary ?: direct.lyricLrclib(song.name, song.artist)
-                } else {
-                    val o = jsonObject(
-                        postBlocking(
-                            mapOf(
-                                "types" to "lyric",
-                                "id" to id,
-                                "source" to song.source,
-                                "name" to song.name,
-                                "artist" to song.artist,
-                            )
+                    var plainCandidate: Pair<String, String>? = null
+                    val primary = if (id.isNotEmpty()) {
+                        runCatching { direct.lyric(song.source, id) }.getOrNull()
+                    } else null
+                    if (primary != null) {
+                        if (DirectMeting.hasLrcTimestamps(primary.first) || DirectMeting.hasLrcTimestamps(primary.second)) {
+                            return@runCatching primary
+                        }
+                        plainCandidate = primary
+                    }
+
+                    // 若播放时走过自动换源，尝试从换源后的实际曲目取歌词
+                    val fallbackSong = getCachedResolvedStream(song.source, song.urlId.ifEmpty { song.id })?.fallbackSong
+                    if (fallbackSong != null) {
+                        val fbId = fallbackSong.lyricId.ifEmpty { fallbackSong.id }
+                        val fbPair = if (fbId.isNotEmpty()) {
+                            runCatching { direct.lyric(fallbackSong.source, fbId) }.getOrNull()
+                        } else null
+                        if (fbPair != null) {
+                            if (DirectMeting.hasLrcTimestamps(fbPair.first) || DirectMeting.hasLrcTimestamps(fbPair.second)) {
+                                return@runCatching fbPair
+                            }
+                            if (plainCandidate == null) plainCandidate = fbPair
+                        }
+                    }
+
+                    // 三级兜底链：网易云免费歌词 → LRCLIB
+                    val chainPair = runCatching {
+                        direct.lyricFallbackChain(
+                            source = song.source,
+                            name = song.name,
+                            artist = song.artist,
+                            excludeId = if (song.source == "netease") id else "",
                         )
-                    )
-                    val lrc = o.jsonStr("lyric")
-                    val tlyric = o.jsonStr("tlyric")
+                    }.getOrNull()
+                    if (chainPair != null) {
+                        if (DirectMeting.hasLrcTimestamps(chainPair.first) || DirectMeting.hasLrcTimestamps(chainPair.second)) {
+                            return@runCatching chainPair
+                        }
+                        if (plainCandidate == null) plainCandidate = chainPair
+                    }
+                    plainCandidate
+                } else {
+                    val params = LinkedHashMap<String, String>().apply {
+                        put("types", "lyric")
+                        put("id", id)
+                        put("source", song.source)
+                        put("name", song.name)
+                        put("artist", song.artist)
+                        if (forceRefresh) put("nocache", "1")
+                    }
+                    val o = jsonObject(postBlocking(params))
+                    val lrc = DirectMeting.cleanLyricText(o.jsonStr("lyric"))
+                    val tlyric = DirectMeting.cleanLyricText(o.jsonStr("tlyric"))
                     if (lrc.isBlank() && tlyric.isBlank()) null else lrc to tlyric
                 }
             }.getOrNull()
@@ -622,7 +723,7 @@ class Api(private val prefs: Prefs) {
                         urlId = sid,
                         picId = "",
                         lyricId = sid,
-                        pic = if (picUrl.isEmpty()) "" else "$picUrl?param=300y300",
+                        pic = appendPicParam(picUrl, "param=300y300"),
                     )
                 )
             }
@@ -631,7 +732,7 @@ class Api(private val prefs: Prefs) {
         Sheet(
             id = id,
             name = p.jsonStr("name"),
-            cover = if (coverUrl.isEmpty()) "" else "$coverUrl?param=200y200",
+            cover = appendPicParam(coverUrl, "param=200y200"),
             creatorName = creator?.jsonStr("nickname").orEmpty(),
             creatorAvatar = upgradeHttps(creator?.jsonStr("avatarUrl").orEmpty()),
             songs = songs,
@@ -892,8 +993,11 @@ class Api(private val prefs: Prefs) {
                     )
                 )
             )
-            if (o.optInt("code") == 1 && o.jsonStr("url").isNotEmpty()) o.jsonStr("url")
-            else throw ApiException(o.jsonStr("msg").ifEmpty { "下载失败" })
+            if (o.optInt("code") == 1 && o.jsonStr("url").isNotEmpty()) {
+                resolveRelativeServerUrl(o.jsonStr("url"))
+            } else {
+                throw ApiException(o.jsonStr("msg").ifEmpty { "下载失败" })
+            }
         }
 
     // ---------- 智能推荐 ----------
@@ -953,4 +1057,9 @@ class Api(private val prefs: Prefs) {
 
     private fun upgradeHttps(url: String): String =
         if (url.startsWith("http://", ignoreCase = true)) "https://" + url.substring(7) else url
+
+    private fun appendPicParam(url: String, param: String): String {
+        if (url.isEmpty()) return ""
+        return if (url.contains('?')) "$url&$param" else "$url?$param"
+    }
 }

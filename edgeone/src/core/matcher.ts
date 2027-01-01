@@ -14,11 +14,11 @@ const HEAVY_GROUPS: string[][] = [
   ],
 ];
 
-const MILD_KEYWORDS = ['翻唱', 'cover', '原唱'];
+const MILD_KEYWORDS = ['翻唱', 'cover'];
 
 function hasKeyword(text: string, kw: string): boolean {
-  if (kw === 'dj' || kw === 'live') {
-    const re = new RegExp(`(?<![a-z])${kw}(?![a-z])`, 'i');
+  if (kw === 'dj' || kw === 'live' || kw === 'ktv' || kw === '8d') {
+    const re = new RegExp(`(?<![a-z0-9])${kw}(?![a-z0-9])`, 'i');
     return re.test(text);
   }
   return text.includes(kw);

@@ -826,8 +826,8 @@ function thisReloadLyric(obj) {
 
     // 第 4 个参数用于强制刷新（追加 cache-busting，并尝试中止前一个歌词请求）
     // 重新加载完成后，立刻按当前播放进度定位歌词（不必等到下一句歌词时间点）
-    ajaxLyric(music, function(str, id, lyricId){
-        lyricCallback(str, id, lyricId);
+    ajaxLyric(music, function(str, id, lyricId, reqToken){
+        lyricCallback(str, id, lyricId, reqToken);
         try {
             if (rem.audio && rem.audio[0]) {
                 refreshLyric(rem.audio[0].currentTime);
@@ -1312,11 +1312,12 @@ function thisDownloadLrc (obj) {
         music = musicList[list].item[index];
     }
     layer.closeAll();
+    var effectiveLyricId = (music.lyric_id && music.lyric_id !== 'null') ? music.lyric_id : (music.id || '');
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=lyric&id=" + encodeURIComponent(music.lyric_id)
-            + "&source=" + encodeURIComponent(music.source)
+        data: "types=lyric&id=" + encodeURIComponent(effectiveLyricId)
+            + "&source=" + encodeURIComponent(music.source || '')
             + "&name=" + encodeURIComponent(music.name || '')
             + "&artist=" + encodeURIComponent($.isArray(music.artist) ? music.artist.join('/') : (music.artist || '')),
         dataType: mkPlayer.dataType,
@@ -1470,44 +1471,67 @@ function updateBackground(url, enableBlur) {
 // 改变右侧封面图像
 // 新的图像地址
 function changeCover(music) {
+    if (!music) return;
+    var cur = (rem.playid !== undefined && musicList[1] && musicList[1].item) ? musicList[1].item[rem.playid] : null;
+    if (cur && (String(cur.id) !== String(music.id) || String(cur.source) !== String(music.source))) {
+        return; // 异步回包已过期，避免旧歌封面覆盖新歌
+    }
     var img = music.pic;    // 获取歌曲封面
-    var animate = false,imgload = false;
+    var animate = false, imgload = false;
 
     if(!img) {  // 封面为空
         ajaxPic(music, changeCover);    // 获取歌曲封面图
-        img == "err";    // 暂时用无图像占个位...
+        img = "err";    // 暂时用无图像占个位...
     }
+
+    $("#music-cover").off('load.cover');
+    $("#blur-img").stop(true, false);
+    var isCurrentCoverSong = function() {
+        var cur = (rem.playid !== undefined && musicList[1] && musicList[1].item) ? musicList[1].item[rem.playid] : null;
+        return !cur || !music || (String(cur.id) === String(music.id) && String(cur.source) === String(music.source));
+    };
+    var safeCssImg = String(img).replace(/["'()\\\r\n]/g, '');
 
     if(img == "err") {
         img = "images/player_cover.png";
     } else {
         // 只有在默认模式下才更新大背景
         if (!mkPlayer.bgConfig || mkPlayer.bgConfig.type !== 'custom') {
+            var $coverEl = $("#music-cover");
+            var sameSrc = ($coverEl.attr("src") === img && $coverEl[0] && $coverEl[0].complete);
             if(mkPlayer.mcoverbg === true && rem.isMobile)      // 移动端封面
             {
-                $("#music-cover").load(function(){
-                    $("#mobile-blur").css('background-image', 'url("' + img + '")');
-                });
+                if (sameSrc) {
+                    $("#mobile-blur").css('background-image', 'url("' + safeCssImg + '")');
+                } else {
+                    $coverEl.one('load.cover', function(){
+                        if (!isCurrentCoverSong()) return;
+                        $("#mobile-blur").css('background-image', 'url("' + safeCssImg + '")');
+                    });
+                }
             }
             else if(mkPlayer.coverbg === true && !rem.isMobile)     // PC端封面
             {
-                $("#music-cover").load(function(){
-                    if(animate) {   // 渐变动画也已完成
-                        // 默认模式下启用模糊
-                        updateBackground(img, true);
-                    } else {
-                        imgload = true;     // 告诉下面的函数，图片已准备好
-                    }
-
-                });
+                if (sameSrc) {
+                    imgload = true;
+                } else {
+                    $coverEl.one('load.cover', function(){
+                        if (!isCurrentCoverSong()) return;
+                        if(animate) {   // 渐变动画也已完成
+                            updateBackground(img, true);
+                        } else {
+                            imgload = true;
+                        }
+                    });
+                }
 
                 // 渐变动画
                 $("#blur-img").animate({opacity: "0.2"}, 1000, function(){
-                    if(imgload) {   // 如果图片已经加载好了
-                        // 默认模式下启用模糊
+                    if (!isCurrentCoverSong()) return;
+                    if(imgload) {
                         updateBackground(img, true);
                     } else {
-                        animate = true;     // 等待图像加载完
+                        animate = true;
                     }
                 });
             }
@@ -1586,8 +1610,12 @@ function loadCollections() {
     rem._collCheck = null;
 
     var tempCollectionIndex = 999; // Use high index to avoid conflicts with other lists
+    if (!musicList[tempCollectionIndex]) {
+        musicList[tempCollectionIndex] = { item: [], name: '我的收藏', id: 'collections' };
+    }
+    rem.dislist = tempCollectionIndex;
 
-    dataBox("list");    // 在主界面显示出播放列表
+    dataBox("list");    // 在主界面显示出播放列表（此时 rem.dislist 已指向收藏，顶部高亮立即生效）
 
     rem.mainList.html('');   // 清空列表中原有的元素
     addListhead();      // 向列表中加入列表头
@@ -2518,9 +2546,9 @@ function addSheet(no, name, cover) {
     if(!cover) cover = "images/player_cover.png";
     if(!name) name = "读取中...";
 
-    var html = '<div class="sheet-item" data-no="' + no + '">' +
-    '    <img class="sheet-cover" src="' +cover+ '">' +
-    '    <p class="sheet-name">' +name+ '</p>' +
+    var html = '<div class="sheet-item" data-no="' + mkEscapeHtml(no) + '">' +
+    '    <img class="sheet-cover" src="' + mkEscapeHtml(cover) + '">' +
+    '    <p class="sheet-name">' + mkEscapeHtml(name) + '</p>' +
     '</div>';
     rem.sheetList.append(html);
 }
@@ -2533,7 +2561,7 @@ function clearSheet() {
 function sheetBar() {
     var barHtml;
     if(playerReaddata('uid')) {
-        barHtml = '已同步 ' + rem.uname + ' 的歌单 <span class="login-btn login-refresh">[刷新]</span> <span class="login-btn login-out">[退出]</span>';
+        barHtml = '已同步 ' + mkEscapeHtml(rem.uname || '') + ' 的歌单 <span class="login-btn login-refresh">[刷新]</span> <span class="login-btn login-out">[退出]</span>';
     } else {
         barHtml = '我的歌单 <span class="login-btn login-in">[点击同步]</span>';
     }
@@ -2556,12 +2584,12 @@ function dataBox(choose) {
             }
             $("#main-list").fadeIn();
             $("#sheet").fadeOut();
-            if(rem.dislist == 1 || rem.dislist == rem.playlist) {  // 正在播放
+            if(rem.dislist == -1 || (rem.dislist >= 0 && musicList[rem.dislist] && musicList[rem.dislist].id === 'collections')) {  // 我的收藏
+                $(".btn[data-action='collections']").addClass('active');
+            } else if(rem.dislist == 1 || rem.dislist == rem.playlist) {  // 正在播放
                 $(".btn[data-action='playing']").addClass('active');
             } else if(rem.dislist == 0) {  // 搜索
                 $(".btn[data-action='search']").addClass('active');
-            } else if(rem.dislist == -1) {  // 我的收藏
-                $(".btn[data-action='collections']").addClass('active');
             } else {  // 其他播放列表
                 $(".btn[data-action='sheet']").addClass('active');
             }
@@ -2704,7 +2732,7 @@ rem.initSheetList = function() {
     // 显示所有的歌单（从系统歌单开始），跳过已添加的智能推荐以避免重复
     for(var i=3; i<musicList.length; i++) {
         if (i === recommendIndex) continue; // 已优先添加
-        if (!musicList[i]) continue;
+        if (!musicList[i] || musicList[i].id === 'collections') continue;
 
         // 达到限制数量则停止追加
         if (addedCount >= maxSheets) {
@@ -2745,14 +2773,16 @@ rem.initSheetList = function() {
 function clearUserlist() {
     if(!rem.uid) return false;
 
-    // 查找用户歌单起点
-    for(var i=1; i<musicList.length; i++) {
-        if(musicList[i].creatorID !== undefined && musicList[i].creatorID == rem.uid) break;    // 找到了就退出
+    // 精准移除属于当前 uid 的同步歌单，保留 musicList[999]（我的收藏）等内置条目
+    for (var i = musicList.length - 1; i >= 1; i--) {
+        if (musicList[i] && musicList[i].id !== 'collections' && musicList[i].creatorID !== undefined && musicList[i].creatorID == rem.uid) {
+            delete musicList[i];
+        }
     }
-
-    // 删除记忆数组
-    musicList.splice(i, musicList.length - i); // 先删除相同的
-    musicList.length = i;
+    // 清理末尾空洞（如果 collections 仍在 999，不影响其他索引）
+    while (musicList.length > 0 && musicList[musicList.length - 1] === undefined) {
+        musicList.pop();
+    }
 
     // 刷新列表显示
     clearSheet();
@@ -2818,7 +2848,11 @@ function playerSavedata(key, data) {
 function playerReaddata(key) {
     if(!window.localStorage) return '';
     key = 'mkPlayer2_' + key;
-    return JSON.parse(localStorage.getItem(key));
+    try {
+        return JSON.parse(localStorage.getItem(key));
+    } catch (e) {
+        return null;
+    }
 }
 
 // 显示评论模态框
@@ -2848,7 +2882,7 @@ function showCommentModal(index) {
 
     // 更新模态框内容
     $("#comment-avatar").attr("src", avatar);
-    $("#comment-username").html('<span style="color: #ff6b35; font-weight: bold;">' + commentType + '</span> ' + username);
+    $("#comment-username").html('<span style="color: #ff6b35; font-weight: bold;">' + commentType + '</span> ' + mkEscapeHtml(username));
     $("#comment-content").text(content);
 
     // 只有在时间有效时才显示时间
@@ -2944,15 +2978,15 @@ function toggleCollection(music) {
                 type: mkPlayer.method,
                 url: mkPlayer.api,
                 data: "types=collections&action=" + action +
-                      "&id=" + encodeURIComponent(music.id) +
-                      "&source=" + encodeURIComponent(music.source) +
-                      "&name=" + encodeURIComponent(music.name) +
-                      "&artist=" + encodeURIComponent(music.artist) +
-                      "&album=" + encodeURIComponent(music.album) +
+                      "&id=" + encodeURIComponent(music.id || '') +
+                      "&source=" + encodeURIComponent(music.source || '') +
+                      "&name=" + encodeURIComponent(music.name || '') +
+                      "&artist=" + encodeURIComponent($.isArray(music.artist) ? music.artist.join('/') : (music.artist || '')) +
+                      "&album=" + encodeURIComponent(music.album || '') +
                       "&pic=" + encodeURIComponent(music.pic || '') +
-                      "&url_id=" + encodeURIComponent(music.url_id) +
-                      "&pic_id=" + encodeURIComponent(music.pic_id) +
-                      "&lyric_id=" + encodeURIComponent(music.lyric_id),
+                      "&url_id=" + encodeURIComponent((music.url_id && music.url_id !== 'null') ? music.url_id : (music.id || '')) +
+                      "&pic_id=" + encodeURIComponent((music.pic_id && music.pic_id !== 'null') ? music.pic_id : '') +
+                      "&lyric_id=" + encodeURIComponent((music.lyric_id && music.lyric_id !== 'null') ? music.lyric_id : (music.id || '')),
                 dataType: mkPlayer.dataType,
                 success: function(jsonData) {
                     if (jsonData.success) {
@@ -3577,7 +3611,8 @@ function openBatchReplaceModal() {
                           "&name=" + encodeURIComponent(q) +
                           "&target_name=" + encodeURIComponent(oldSong.name || '') +
                           "&target_artist=" + encodeURIComponent(artist) +
-                          "&filter_vip=" + mkPlayer.filterVip,
+                          "&filter_vip=" + mkPlayer.filterVip +
+                          "&filter_junk=" + (mkPlayer.filterJunk !== false),
                     dataType: mkPlayer.dataType,
                     complete: function() { setTimeout(nextSearch, 220); },
                     success: function(arr) {

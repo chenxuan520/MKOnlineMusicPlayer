@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,6 +106,7 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
     }
 
     var refreshJob by remember { mutableStateOf<Job?>(null) }
+    var refreshSeq by remember { mutableIntStateOf(0) }
     var detectJob by remember { mutableStateOf<Job?>(null) }
     var detecting by remember { mutableStateOf(false) }
     var removingDead by remember { mutableStateOf(false) }
@@ -118,23 +120,27 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
         refreshing = true
         loading = true
         error = null
-        lateinit var currentJob: Job
-        currentJob = scope.launch {
+        val seq = ++refreshSeq
+        refreshJob = scope.launch {
             try {
                 val data = api.collectionsList()
+                if (refreshSeq != seq) return@launch
                 list.clear()
                 list.addAll(data)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                error = e.message ?: "加载收藏失败"
+                if (refreshSeq == seq) {
+                    val msg = e.message ?: "加载收藏失败"
+                    if (list.isEmpty()) error = msg else pm.toast(msg)
+                }
             } finally {
-                if (refreshJob == currentJob) {
+                if (refreshSeq == seq) {
                     loading = false
                     refreshing = false
                 }
             }
         }
-        refreshJob = currentJob
     }
 
     // ---------- 检测收藏有效性（对齐 Web 端 checkMusicUrl） ----------
@@ -251,7 +257,7 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
                         ) {
                             Text("搜同款")
                         }
-                        TextButton(onClick = ::removeDead, enabled = !removingDead) {
+                        TextButton(onClick = ::removeDead, enabled = !removingDead && !detecting) {
                             Text(
                                 if (removingDead) "删除中…" else "删失效 ${deadKeys.size}",
                                 color = MaterialTheme.colorScheme.error,
@@ -288,11 +294,11 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
             ) {
                 when {
                     loading && list.isEmpty() -> LoadingBox(true)
-                    error != null -> EmptyHint(error!!)
+                    error != null && list.isEmpty() -> EmptyHint(error!!)
                     list.isEmpty() -> EmptyHint("还没有收藏任何歌曲")
                     shown.isEmpty() -> EmptyHint("没有匹配 \"$query\" 的收藏")
                     else -> LazyColumn(Modifier.fillMaxSize()) {
-                        itemsIndexed(items = shown, key = { _, s -> s.key }) { i, song ->
+                        itemsIndexed(items = shown, key = { idx, s -> "${s.key}#$idx" }) { i, song ->
                             SongRow(
                                 song = song,
                                 playing = current?.key == song.key,
@@ -460,7 +466,7 @@ private fun FindReplacementDialog(
                     error != null -> EmptyHint(error!!)
                     candidates.isEmpty() -> EmptyHint("未找到其他音源的同款版本")
                     else -> LazyColumn(Modifier.fillMaxWidth()) {
-                        itemsIndexed(items = candidates, key = { _, s -> s.key }) { i, cand ->
+                        itemsIndexed(items = candidates, key = { idx, s -> "${s.key}#$idx" }) { i, cand ->
                             Row(
                                 Modifier.fillMaxWidth().padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -586,7 +592,7 @@ private fun BatchReplaceDialog(
                     LoadingBox(true)
                 } else {
                     LazyColumn(Modifier.fillMaxWidth()) {
-                        itemsIndexed(items = rows, key = { _, r -> r.oldSong.key }) { i, row ->
+                        itemsIndexed(items = rows, key = { idx, r -> "${r.oldSong.key}#$idx" }) { i, row ->
                             val picked = row.candidates.getOrNull(row.pickIndex)
                             Row(
                                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
@@ -746,7 +752,7 @@ private fun RemovedRecordsDialog(
                     error != null -> EmptyHint(error!!)
                     records.isEmpty() -> EmptyHint("暂无失效清除记录")
                     else -> LazyColumn(Modifier.fillMaxWidth()) {
-                        itemsIndexed(items = records, key = { _, r -> r.song.key }) { i, item ->
+                        itemsIndexed(items = records, key = { idx, r -> "${r.song.key}#$idx" }) { i, item ->
                             val song = item.song
                             Row(
                                 Modifier
@@ -888,16 +894,9 @@ fun HistoryScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
     val pm = container.playerManager
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val list = remember { mutableStateListOf<Song>() }
-    var loaded by remember { mutableStateOf(false) }
+    val list by container.prefs.history.collectAsState()
     val current by pm.currentSong.collectAsState()
     val (actionSong, setActionSong) = rememberSongActions()
-
-    LaunchedEffect(Unit) {
-        list.clear()
-        list.addAll(container.prefs.loadHistory())
-        loaded = true
-    }
 
     Scaffold(
         topBar = {
@@ -907,7 +906,6 @@ fun HistoryScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
                     if (list.isNotEmpty()) {
                         IconButton(onClick = {
                             container.prefs.clearHistory()
-                            list.clear()
                             pm.toast("已清空历史")
                         }) { Icon(Icons.Default.DeleteSweep, contentDescription = "清空") }
                     }
@@ -916,9 +914,7 @@ fun HistoryScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            if (!loaded) {
-                LoadingBox(true)
-            } else if (list.isEmpty()) {
+            if (list.isEmpty()) {
                 EmptyHint("暂无播放历史")
             } else {
                 LazyColumn(Modifier.fillMaxSize()) {
@@ -928,7 +924,7 @@ fun HistoryScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
                             song = song,
                             playing = current?.key == song.key,
                             index = i,
-                            onClick = { pm.playAll(list.toList(), i) },
+                            onClick = { pm.playAll(list, i) },
                             onLongClick = { setActionSong(song) },
                         )
                     }

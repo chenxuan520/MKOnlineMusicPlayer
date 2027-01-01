@@ -772,8 +772,12 @@ class Meting
             );
             break;
             case 'tencent':
-            preg_match('/data-id="(\d.*?)"/', $this->curl('https://y.qq.com/n/yqq/song/'.$id.'.html')->raw, $newId);
-            $newId = $newId[1];
+            $infoRaw = $this->curl('https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid='.rawurlencode($id).'&platform=yqq&format=json')->raw;
+            $infoJson = json_decode($infoRaw, true);
+            $newId = isset($infoJson['data'][0]['id']) ? (string)$infoJson['data'][0]['id'] : '';
+            if (!preg_match('/^\d+$/', $newId)) {
+                return json_encode(array('hot_comment' => array(), 'comment' => array()));
+            }
             $api = array(
                 'method'    => 'GET',
                 'url'       => 'https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg',
@@ -892,7 +896,7 @@ class Meting
                 'method' => 'GET',
                 'url'    => 'http://krcs.kugou.com/search',
                 'body'   => array(
-                    'keyword'  => '%20-%20',
+                    'keyword'  => ' - ',
                     'ver'      => 1,
                     'hash'     => $id,
                     'client'   => 'mobi',
@@ -1535,11 +1539,17 @@ class Meting
 
     private function tencent_lyric($result)
     {
-        $result = substr($result, 18, -1);
-        $result = json_decode($result, true);
+        $start = strpos((string)$result, '{');
+        $end = strrpos((string)$result, '}');
+        $jsonStr = ($start !== false && $end !== false && $end > $start)
+            ? substr((string)$result, $start, $end - $start + 1)
+            : '';
+        $result = json_decode($jsonStr, true);
+        $rawLrc = (is_array($result) && isset($result['lyric'])) ? (string)base64_decode($result['lyric']) : '';
+        $rawTrans = (is_array($result) && isset($result['trans'])) ? (string)base64_decode($result['trans']) : '';
         $data = array(
-            'lyric'  => isset($result['lyric']) ? base64_decode($result['lyric']) : '',
-            'tlyric' => isset($result['trans']) ? base64_decode($result['trans']) : '',
+            'lyric'  => html_entity_decode($rawLrc, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
+            'tlyric' => html_entity_decode($rawTrans, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
         );
 
         return json_encode($data, JSON_UNESCAPED_UNICODE);
@@ -1581,6 +1591,9 @@ class Meting
     private function kugou_lyric($result)
     {
         $result = json_decode($result, true);
+        if (!is_array($result) || empty($result['candidates'][0]['accesskey']) || empty($result['candidates'][0]['id'])) {
+            return json_encode(array('lyric' => '', 'tlyric' => ''), JSON_UNESCAPED_UNICODE);
+        }
         $api = array(
             'method' => 'GET',
             'url'    => 'http://lyrics.kugou.com/download',
@@ -1594,8 +1607,12 @@ class Meting
             ),
         );
         $data = json_decode($this->exec($api), true);
+        $decoded = (is_array($data) && !empty($data['content'])) ? (string)base64_decode($data['content']) : '';
+        if (substr($decoded, 0, 3) === "\xEF\xBB\xBF") {
+            $decoded = substr($decoded, 3);
+        }
         $arr = array(
-            'lyric'  => base64_decode($data['content']),
+            'lyric'  => $decoded,
             'tlyric' => '',
         );
 

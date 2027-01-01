@@ -38,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -164,6 +165,7 @@ fun PlayerScreen(
             LyricArea(
                 lyricState = lyricState,
                 positionMs = position,
+                onRetry = { pm.reloadLyric() },
                 modifier = Modifier.weight(1f),
             )
 
@@ -179,7 +181,11 @@ fun PlayerScreen(
                     dragValue = v
                 },
                 onValueChangeFinished = {
-                    if (dur > 0) pm.seekTo((dragValue * dur).toLong())
+                    if (dur > 0) {
+                        val targetMs = (dragValue * dur).toLong()
+                        position = targetMs
+                        pm.seekTo(targetMs)
+                    }
                     dragging = false
                 },
             )
@@ -266,43 +272,68 @@ fun PlayerScreen(
 private fun LyricArea(
     lyricState: LyricState,
     positionMs: Long,
+    onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val listState = rememberLazyListState()
     when (lyricState) {
-        LyricState.Idle, LyricState.Loading -> Box(
+        LyricState.Loading -> Box(
             modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
             CircularProgressIndicator(strokeWidth = 2.dp)
         }
-        LyricState.Empty -> Box(
+        LyricState.Idle, LyricState.Empty -> Box(
             modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
-            Text("暂无歌词", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("暂无歌词", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                TextButton(onClick = onRetry) {
+                    Text(if (lyricState == LyricState.Idle) "加载歌词" else "重试获取歌词")
+                }
+            }
         }
         is LyricState.Ready -> {
             val lines = lyricState.lines
-            val activeIdx = remember(positionMs, lines) {
-                lines.indexOfLast { it.timeMs <= positionMs }.coerceAtLeast(0)
+            val isSynced = lyricState.isSynced
+            val listState = rememberLazyListState()
+            LaunchedEffect(lines) {
+                listState.scrollToItem(0)
             }
-            LaunchedEffect(activeIdx) {
-                listState.animateScrollToItem((activeIdx - 2).coerceAtLeast(0))
+            val activeIdx = remember(positionMs, lines, isSynced) {
+                if (!isSynced) -1 else lines.indexOfLast { it.timeMs <= positionMs }.coerceAtLeast(0)
+            }
+            LaunchedEffect(activeIdx, isSynced) {
+                if (isSynced && activeIdx >= 0 && !listState.isScrollInProgress) {
+                    listState.animateScrollToItem((activeIdx - 2).coerceAtLeast(0))
+                }
             }
             LazyColumn(
                 state = listState,
                 modifier = modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (!isSynced) {
+                    item {
+                        Text(
+                            "纯文本歌词（不支持滚动同步）",
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
                 items(lines.size) { i ->
                     val line = lines[i]
+                    val highlighted = isSynced && i == activeIdx
                     Text(
                         line.text,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                        color = if (i == activeIdx) MaterialTheme.colorScheme.primary
+                        color = if (highlighted) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = if (i == activeIdx) MaterialTheme.typography.bodyLarge
+                        style = if (highlighted) MaterialTheme.typography.bodyLarge
                         else MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center,
                     )

@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,9 +90,12 @@ fun SongRow(
                 modifier = Modifier.width(28.dp),
             )
         }
-        // 封面 URL 有时效，播放时补全后存入 CoverCache，这里优先从缓存读
-        val picUrl = remember(song.key, CoverCache.get(song)) {
-            CoverCache.get(song)
+        // 封面 URL 有时效，仅 song.pic 为空时订阅 CoverCache.version 减少无关行重组
+        val picUrl = if (song.pic.isNotEmpty()) {
+            song.pic
+        } else {
+            val coverVer by CoverCache.version.collectAsState()
+            remember(song.key, coverVer) { CoverCache.get(song) }
         }
         CoverImage(picUrl, 44)
         Spacer(Modifier.width(10.dp))

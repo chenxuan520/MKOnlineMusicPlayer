@@ -7,6 +7,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
@@ -17,6 +18,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.mkonline.player.MkApp
+import com.mkonline.player.data.PlayMode
 import com.mkonline.player.widget.PlayerWidgetProvider
 import java.io.IOException
 
@@ -34,7 +36,9 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
-        val api = (application as MkApp).container.api
+        val container = (application as MkApp).container
+        val api = container.api
+        val prefs = container.prefs
 
         val http = DefaultHttpDataSource.Factory()
             .setUserAgent(com.mkonline.player.data.DirectMeting.DESKTOP_UA)
@@ -60,20 +64,53 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+
         val player = ExoPlayer.Builder(
             this,
             DefaultMediaSourceFactory(this).setDataSourceFactory(resolving),
         ).build().apply {
-            setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus= */ true)
+            setAudioAttributes(audioAttributes, /* handleAudioFocus= */ true)
             setHandleAudioBecomingNoisy(true)
             setWakeMode(C.WAKE_MODE_LOCAL)
         }
 
-        // 切歌/播放态/元数据变化时推送状态到桌面部件
+        // 冷启动（如桌面部件直接点播放/切歌）时自动恢复上次保存的播放队列与播放模式
+        val (savedQueue, savedIdx) = prefs.loadQueue()
+        if (savedQueue.isNotEmpty() && player.mediaItemCount == 0) {
+            player.setMediaItems(savedQueue.map(PlayerManager::buildMediaItem), savedIdx, 0L)
+            when (prefs.settings.value.playMode) {
+                PlayMode.ORDER -> {
+                    player.shuffleModeEnabled = false
+                    player.repeatMode = Player.REPEAT_MODE_ALL
+                }
+                PlayMode.RANDOM -> {
+                    player.shuffleModeEnabled = true
+                    player.repeatMode = Player.REPEAT_MODE_ALL
+                }
+                PlayMode.SINGLE -> {
+                    player.shuffleModeEnabled = false
+                    player.repeatMode = Player.REPEAT_MODE_ONE
+                }
+            }
+        }
+
+        // 切歌/播放态/元数据变化时推送状态到桌面部件；播放报错时清理该曲目过期流缓存
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = pushToWidget(player)
             override fun onIsPlayingChanged(isPlaying: Boolean) = pushToWidget(player)
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) = pushToWidget(player)
+            override fun onPlayerError(error: PlaybackException) {
+                val uri = player.currentMediaItem?.localConfiguration?.uri
+                if (uri?.scheme == "mk") {
+                    val source = uri.host ?: "netease"
+                    val id = uri.pathSegments.firstOrNull() ?: uri.path.orEmpty().removePrefix("/")
+                    api.invalidateResolvedStream(source, id)
+                }
+            }
         })
 
         mediaSession = MediaSession.Builder(this, player).build()
@@ -104,11 +141,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        // 服务结束时把暂停态推给挂件，避免界面残留"播放中"
-        PlayerWidgetProvider.updateFromService(
-            this,
-            title = "", artist = "", art = "", playing = false,
-        )
+        // 服务结束时仅把播放态改为暂停，保留上次曲目标题与封面
+        PlayerWidgetProvider.setPlayingStopped(this)
         mediaSession?.run {
             player.release()
             release()

@@ -43,8 +43,8 @@ function scoreSongCandidate(song, targetName, targetArtist, filterJunk) {
             ['伴奏', 'ktv', '消音', '纯伴奏', 'instrumental', '3d环绕', '8d', '环绕版', '搞笑版', '鬼畜', '恶搞', '铃声', '片段', '试听版', '高潮版']
         ];
         function hasKw(text, kw) {
-            if (kw === 'dj' || kw === 'live') {
-                return new RegExp('(?:^|[^a-z])' + kw + '(?:$|[^a-z])', 'i').test(text);
+            if (kw === 'dj' || kw === 'live' || kw === 'ktv' || kw === '8d') {
+                return new RegExp('(?:^|[^a-z0-9])' + kw + '(?:$|[^a-z0-9])', 'i').test(text);
             }
             return text.indexOf(kw) !== -1;
         }
@@ -65,7 +65,7 @@ function scoreSongCandidate(song, targetName, targetArtist, filterJunk) {
             }
         }
 
-        var mildKeywords = ['翻唱', 'cover', '原唱'];
+        var mildKeywords = ['翻唱', 'cover'];
         for (var j = 0; j < mildKeywords.length; j++) {
             var mkw = mildKeywords[j];
             if (queryLower.indexOf(mkw) !== -1) continue;
@@ -236,31 +236,33 @@ function ajaxUrl(music, callback)
         return true;
     }
 
+    var reqUrlId = (music.url_id && music.url_id !== 'null') ? music.url_id : music.id;
     $.ajax({
         type: mkPlayer.method,
         url: mkPlayer.api,
-        data: "types=url&id=" + encodeURIComponent(music.id) + "&source=" + encodeURIComponent(music.source),
+        data: "types=url&id=" + encodeURIComponent(reqUrlId) + "&source=" + encodeURIComponent(music.source),
         dataType: mkPlayer.dataType,
         success: function(jsonData){
+            var url = (jsonData && typeof jsonData.url === "string") ? jsonData.url : "";
             // 调试信息输出
             if(mkPlayer.debug) {
-                console.debug("歌曲链接：" + jsonData.url);
+                console.debug("歌曲链接：" + url);
             }
 
             // 解决网易云音乐部分歌曲无法播放问题
             if(music.source == "netease") {
-                if(jsonData.url === "") {
-                    jsonData.url = "https://music.163.com/song/media/outer/url?id=" + music.id + ".mp3";
+                if(url === "") {
+                    url = "https://music.163.com/song/media/outer/url?id=" + encodeURIComponent(reqUrlId) + ".mp3";
                 } else {
-                    jsonData.url = jsonData.url.replace(/m7c.music./g, "m7.music.");
-                    jsonData.url = jsonData.url.replace(/m8c.music./g, "m8.music.");
+                    url = url.replace(/m7c\.music\./g, "m7.music.");
+                    url = url.replace(/m8c\.music\./g, "m8.music.");
                 }
             }
 
-            if(jsonData.url === "") {
+            if(url === "") {
                 music.url = "err";
             } else {
-                music.url = jsonData.url;    // 记录结果
+                music.url = url;    // 记录结果
             }
 
             updateMinfo(music); // 更新音乐信息
@@ -346,17 +348,22 @@ function checkMusicUrl(music, callback, opts) {
 
     function tryOnce() {
         attempt++;
+        var reqCheckId = (music.url_id && music.url_id !== 'null') ? music.url_id : music.id;
         $.ajax({
             type: mkPlayer.method,
             url: mkPlayer.api,
-            data: "types=url&id=" + encodeURIComponent(music.id) + "&source=" + encodeURIComponent(music.source),
+            data: "types=url&id=" + encodeURIComponent(reqCheckId) + "&source=" + encodeURIComponent(music.source),
             dataType: mkPlayer.dataType,
             success: function(jsonData) {
                 var url = (jsonData && typeof jsonData.url === "string") ? jsonData.url : "";
 
-                // 与 ajaxUrl 一致：网易云拿不到链接时回退 outer 链接
-                if (music.source == "netease" && url === "") {
-                    url = "https://music.163.com/song/media/outer/url?id=" + music.id + ".mp3";
+                // 与 ajaxUrl 一致：网易云拿不到链接时回退 outer 链接并修正 m7c/m8c 域名
+                if (music.source == "netease") {
+                    if (url === "") {
+                        url = "https://music.163.com/song/media/outer/url?id=" + encodeURIComponent(reqCheckId) + ".mp3";
+                    } else {
+                        url = url.replace(/m7c\.music\./g, "m7.music.").replace(/m8c\.music\./g, "m8.music.");
+                    }
                 }
 
                 if (url === "") {
@@ -393,7 +400,7 @@ function ajaxPic(music, callback)
         return true;
     }
     // pic_id 为空，赋值链接错误。直接回调
-    if(music.pic_id === null) {
+    if(!music.pic_id || music.pic_id === "null" || music.pic_id === "undefined") {
         music.pic = "err";
         updateMinfo(music); // 更新音乐信息
         callback(music);
@@ -406,13 +413,13 @@ function ajaxPic(music, callback)
         data: "types=pic&id=" + encodeURIComponent(music.pic_id) + "&source=" + encodeURIComponent(music.source),
         dataType: mkPlayer.dataType,
         success: function(jsonData){
-            // 调试信息输出
+            var picUrl = (jsonData && typeof jsonData.url === "string") ? jsonData.url : "";
             if(mkPlayer.debug) {
-                console.log("歌曲封面：" + jsonData.url);
+                console.log("歌曲封面：" + picUrl);
             }
 
-            if(jsonData.url !== "") {
-                music.pic = jsonData.url;    // 记录结果
+            if(picUrl !== "") {
+                music.pic = picUrl;    // 记录结果
             } else {
                 music.pic = "err";
             }
@@ -458,37 +465,41 @@ function ajaxPlayList(lid, id, callback) {
                 return;
             }
 
-            // 存储歌单信息
+            var creator = jsonData.playlist.creator || {};
             var tempList = {
                 id: lid,    // 列表的网易云 id
-                name: jsonData.playlist.name,   // 列表名字
-                cover: jsonData.playlist.coverImgUrl,   // 列表封面
-                creatorName: jsonData.playlist.creator.nickname,   // 列表创建者名字
-                creatorAvatar: jsonData.playlist.creator.avatarUrl,   // 列表创建者头像
+                name: jsonData.playlist.name || '',   // 列表名字
+                cover: jsonData.playlist.coverImgUrl || '',   // 列表封面
+                creatorName: creator.nickname || '',   // 列表创建者名字
+                creatorAvatar: creator.avatarUrl || '',   // 列表创建者头像
                 item: []
             };
 
-            if(jsonData.playlist.coverImgUrl !== '') {
-                tempList.cover = jsonData.playlist.coverImgUrl + "?param=200y200";
+            if(tempList.cover !== '') {
+                tempList.cover = tempList.cover + (tempList.cover.indexOf('?') === -1 ? '?param=200y200' : '&param=200y200');
             } else {
                 tempList.cover = musicList[id].cover;
             }
 
-            if(typeof jsonData.playlist.tracks !== undefined || jsonData.playlist.tracks.length !== 0) {
-                // 存储歌单中的音乐信息
+            if($.isArray(jsonData.playlist.tracks) && jsonData.playlist.tracks.length > 0) {
                 for (var i = 0; i < jsonData.playlist.tracks.length; i++) {
-                    tempList.item[i] =  {
-                        id: jsonData.playlist.tracks[i].id,  // 音乐ID
-                        name: jsonData.playlist.tracks[i].name,  // 音乐名字
-                        artist: jsonData.playlist.tracks[i].ar[0].name, // 艺术家名字
-                        album: jsonData.playlist.tracks[i].al.name,    // 专辑名字
-                        source: "netease",     // 音乐来源
-                        url_id: jsonData.playlist.tracks[i].id,  // 链接ID
-                        pic_id: null,  // 封面ID
-                        lyric_id: jsonData.playlist.tracks[i].id,  // 歌词ID
-                        pic: jsonData.playlist.tracks[i].al.picUrl + "?param=300y300",    // 专辑图片
-                        url: null   // mp3链接
-                    };
+                    var tr = jsonData.playlist.tracks[i] || {};
+                    var arArr = $.isArray(tr.ar) ? tr.ar : [];
+                    var artistStr = arArr.map(function(a) { return (a && a.name) ? a.name : ''; }).filter(Boolean).join('/');
+                    var alObj = tr.al || {};
+                    var trPic = alObj.picUrl ? (alObj.picUrl + (alObj.picUrl.indexOf('?') === -1 ? '?param=300y300' : '&param=300y300')) : '';
+                    tempList.item.push({
+                        id: tr.id,
+                        name: tr.name || '',
+                        artist: artistStr,
+                        album: alObj.name || '',
+                        source: "netease",
+                        url_id: tr.id,
+                        pic_id: '',
+                        lyric_id: tr.id,
+                        pic: trPic,
+                        url: null
+                    });
                 }
             }
 
@@ -518,7 +529,7 @@ function ajaxPlayList(lid, id, callback) {
 
             // 改变前端列表
             $(".sheet-item[data-no='" + id + "'] .sheet-cover").attr('src', tempList.cover);    // 专辑封面
-            $(".sheet-item[data-no='" + id + "'] .sheet-name").html(tempList.name);     // 专辑名字
+            $(".sheet-item[data-no='" + id + "'] .sheet-name").text(tempList.name);     // 专辑名字（防 XSS）
 
             // 调试信息输出
             if(mkPlayer.debug) {
@@ -537,36 +548,41 @@ function ajaxPlayList(lid, id, callback) {
 // 参数：音乐对象，回调函数
 // 增加一次自动重试机制：请求失败后延时重试 1 次
 function ajaxLyric(music, callback, retry, force, reqToken) {
-    lyricTip(force ? '歌词重新加载中...' : '歌词加载中...');
-
-    // 如果没有歌词ID，则提示无歌词并清理状态
-    if(!music.lyric_id) {
-        rem.lyric = '';
-        lyricTip('没有歌词');
-        return;
-    }
-
-    // 若存在上一次未完成的歌词请求，先中止，避免长时间挂起导致 UI 一直停留在“加载中”
+    // 若存在上一次未完成的歌词请求或延迟重试定时器，先中止，避免旧歌回调覆盖新歌
     try {
+        if (rem.lyricRetryTimer) {
+            clearTimeout(rem.lyricRetryTimer);
+            rem.lyricRetryTimer = null;
+        }
         if (rem.lyricAjax && rem.lyricAjax.readyState !== 4) {
             rem.lyricAjax.abort();
         }
     } catch (e) {}
 
-    var dataStr = "types=lyric&id=" + encodeURIComponent(music.lyric_id)
-        + "&source=" + encodeURIComponent(music.source)
+    // 生成并记录本次歌词请求令牌（含无歌词早退路径，防止旧歌回包晚到覆盖）
+    if (!reqToken) {
+        reqToken = String(Date.now()) + '_' + String(music.source || '') + '_' + String(music.lyric_id || '') + '_' + String(music.id || '');
+    }
+    rem.lyricReqToken = reqToken;
+
+    lyricTip(force ? '歌词重新加载中...' : '歌词加载中...');
+
+    // 允许没有 lyric_id 但有歌名的曲目继续请求服务端走网易云/LRCLIB 兜底
+    var effectiveLyricId = (music.lyric_id && music.lyric_id !== 'null') ? music.lyric_id : (music.id || '');
+    if(!effectiveLyricId && !music.name) {
+        rem.lyric = '';
+        rem.lyricPlain = false;
+        lyricTip('没有歌词');
+        return;
+    }
+
+    var dataStr = "types=lyric&id=" + encodeURIComponent(effectiveLyricId)
+        + "&source=" + encodeURIComponent(music.source || '')
         + "&name=" + encodeURIComponent(music.name || '')
         + "&artist=" + encodeURIComponent($.isArray(music.artist) ? music.artist.join('/') : (music.artist || ''));
     if (force) {
         dataStr += "&_t=" + Date.now();
     }
-
-    // 生成并记录本次歌词请求令牌，用于回调侧避免“回包成功但 UI 仍停留在加载中”的竞态/错配
-    // 说明：token 需要在重试时保持一致，所以允许外部传入
-    if (!reqToken) {
-        reqToken = String(Date.now()) + '_' + String(music.source || '') + '_' + String(music.lyric_id || '') + '_' + String(music.id || '');
-    }
-    rem.lyricReqToken = reqToken;
 
     rem.lyricAjax = $.ajax({
         type: mkPlayer.method,
@@ -577,35 +593,44 @@ function ajaxLyric(music, callback, retry, force, reqToken) {
         // 避免接口长时间无响应导致一直卡在“歌词加载中..."
         timeout: 20000,
         success: function(jsonData){
+            if (String(reqToken) !== String(rem.lyricReqToken)) {
+                return;
+            }
             // 调试信息输出
             if (mkPlayer.debug) {
                 console.debug("歌词获取成功");
             }
 
-            if (jsonData.lyric) {
+            if (jsonData && jsonData.lyric) {
                 // 传入歌曲ID + 歌词ID：用于回调侧做更稳健的幂等性校验（兼容不同来源的类型差异）
                 callback(jsonData.lyric, music.id, music.lyric_id, reqToken);
             } else {
                 // 成功但无歌词：明确提示“没有歌词”，并清理状态
                 rem.lyric = '';
+                rem.lyricPlain = false;
                 lyricTip('没有歌词');
             }
         },   //success
         error: function(XMLHttpRequest, textStatus, errorThrown) {
-            // 主动 abort 的请求不提示失败
-            if (textStatus === 'abort') {
+            // 主动 abort 或已切歌的过期请求不提示失败、也不覆盖新歌状态
+            if (textStatus === 'abort' || String(reqToken) !== String(rem.lyricReqToken)) {
                 return;
             }
             layer.msg('歌词读取失败 - ' + XMLHttpRequest.status);
             console.error(XMLHttpRequest + textStatus + errorThrown);
-            // 失败时自动重试一次（仅重试 1 次）
+            // 失败时自动重试一次（仅重试 1 次），回调触发前再次核验 reqToken
             if (!retry) {
-                setTimeout(function(){
+                rem.lyricRetryTimer = setTimeout(function(){
+                    rem.lyricRetryTimer = null;
+                    if (String(reqToken) !== String(rem.lyricReqToken)) {
+                        return;
+                    }
                     ajaxLyric(music, callback, true, force, reqToken);
                 }, 800);
             } else {
                 // 二次失败：明确提示请求失败，并清理状态
                 rem.lyric = '';
+                rem.lyricPlain = false;
                 lyricTip('歌词读取失败');
             }
         }   // error
@@ -627,12 +652,12 @@ function ajaxUserList(uid)
             if(tmpLoading) layer.close(tmpLoading);    // 关闭加载中动画
         },  // complete
         success: function(jsonData){
-            if(jsonData.code == "-1" || jsonData.code == 400){
+            if(!jsonData || jsonData.code == "-1" || jsonData.code == 400){
                 layer.msg('用户 uid 输入有误', {anim:6});
                 return false;
             }
 
-            if(jsonData.playlist.length === 0 || typeof(jsonData.playlist.length) === "undefined")
+            if(!$.isArray(jsonData.playlist) || jsonData.playlist.length === 0)
             {
                 layer.msg('没找到用户 ' + uid + ' 的歌单', {anim:6});
                 return false;
@@ -640,22 +665,24 @@ function ajaxUserList(uid)
                 var tempList,userList = [];
                 $("#sheet-bar").remove();   // 移除登陆条
                 rem.uid = uid;  // 记录已同步用户 uid
-                rem.uname = jsonData.playlist[0].creator.nickname;  // 第一个列表(喜欢列表)的创建者即用户昵称
-                layer.msg('欢迎您 '+rem.uname);
+                var firstCreator = jsonData.playlist[0] && jsonData.playlist[0].creator;
+                rem.uname = (firstCreator && firstCreator.nickname) ? firstCreator.nickname : ('用户' + uid);
+                layer.msg('欢迎您 ' + mkEscapeHtml(rem.uname));
                 // 记录登录用户
                 playerSavedata('uid', rem.uid);
                 playerSavedata('uname', rem.uname);
 
                 for (var i = 0; i < jsonData.playlist.length; i++)
                 {
+                    var plCreator = jsonData.playlist[i] && jsonData.playlist[i].creator;
                     // 获取歌单信息
                     tempList = {
                         id: jsonData.playlist[i].id,    // 列表的网易云 id
                         name: jsonData.playlist[i].name,   // 列表名字
                         cover: jsonData.playlist[i].coverImgUrl  + "?param=200y200",   // 列表封面
                         creatorID: uid,   // 列表创建者id
-                        creatorName: jsonData.playlist[i].creator.nickname,   // 列表创建者名字
-                        creatorAvatar: jsonData.playlist[i].creator.avatarUrl,   // 列表创建者头像
+                        creatorName: (plCreator && plCreator.nickname) ? plCreator.nickname : rem.uname,   // 列表创建者名字
+                        creatorAvatar: (plCreator && plCreator.avatarUrl) ? plCreator.avatarUrl : '',   // 列表创建者头像
                         item: []
                     };
                     // 存储并显示播放列表

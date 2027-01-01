@@ -79,6 +79,8 @@ fun SettingsScreen(container: AppContainer) {
             current = settings.appMode,
             onSelect = { mode ->
                 if (mode == settings.appMode) return@AppModeRow
+                clearSearchCache()
+                container.api.clearResolvedStreamCache()
                 if (mode == AppMode.DIRECT) {
                     container.prefs.update { it.copy(appMode = AppMode.DIRECT) }
                     pm.toast("已切换为直连模式（免服务端）")
@@ -138,6 +140,7 @@ fun SettingsScreen(container: AppContainer) {
                     val clean = DirectMeting.sanitizeHeaderValue(neteaseCookie)
                     neteaseCookie = clean
                     container.prefs.update { it.copy(neteaseCookie = clean) }
+                    container.api.clearResolvedStreamCache()
                     pm.toast(if (clean.isEmpty()) "已恢复默认网易云 Cookie" else "已保存网易云 Cookie")
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -157,6 +160,7 @@ fun SettingsScreen(container: AppContainer) {
                     if (raw.isEmpty()) {
                         gdApiUrl = ""
                         container.prefs.update { it.copy(gdApiUrl = "") }
+                        container.api.clearResolvedStreamCache()
                         pm.toast("已恢复默认第三方聚合 API")
                     } else {
                         val clean = DirectMeting.sanitizeGdApiUrl(raw)
@@ -165,6 +169,7 @@ fun SettingsScreen(container: AppContainer) {
                         } else {
                             gdApiUrl = clean
                             container.prefs.update { it.copy(gdApiUrl = clean) }
+                            container.api.clearResolvedStreamCache()
                             pm.toast("已保存第三方聚合 API")
                         }
                     }

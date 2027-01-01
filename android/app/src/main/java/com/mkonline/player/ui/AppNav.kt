@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -75,20 +76,23 @@ fun AppNav(container: AppContainer) {
         (settings.authenticated && settings.serverUrl.isNotBlank())
 
     LaunchedEffect(canEnterHome) {
-        if (!canEnterHome && nav.currentDestination?.route != "auth") {
+        val route = nav.currentDestination?.route
+        if (!canEnterHome && route != null && route != "auth") {
             clearSearchCache()
             clearSheetCache()
+            container.api.clearResolvedStreamCache()
             container.playerManager.clearQueue()
             nav.navigate("auth") { popUpTo(0) { inclusive = true } }
         }
     }
 
-    // 运行模式切换时刷新当前曲目的收藏图标状态（服务端收藏与本机直连收藏独立）
-    LaunchedEffect(settings.appMode) {
+    // 运行模式或服务器切换时刷新当前曲目收藏图标并清理过期流缓存
+    LaunchedEffect(settings.appMode, settings.serverUrl) {
+        container.api.clearResolvedStreamCache()
         pm.refreshFavorite()
     }
 
-    val start = if (canEnterHome) "home" else "auth"
+    val start = remember { if (canEnterHome) "home" else "auth" }
 
     NavHost(navController = nav, startDestination = start) {
         composable("auth") {
@@ -124,7 +128,15 @@ fun AppNav(container: AppContainer) {
         }
         composable("sheet/{id}") { entry ->
             val id = entry.arguments?.getString("id").orEmpty()
-            SheetDetailScreen(container = container, id = id, onBack = { nav.popBackStack() })
+            SheetDetailScreen(
+                container = container,
+                id = id,
+                onBack = { nav.popBackStack() },
+                onOpenComments = { song ->
+                    val title = "${song.name} - ${song.artist}"
+                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                },
+            )
         }
         composable(
             route = "comments/{source}/{id}?name={name}",

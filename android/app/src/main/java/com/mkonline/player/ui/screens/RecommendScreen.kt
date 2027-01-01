@@ -88,7 +88,13 @@ fun RecommendScreen(
         scope.launch {
             try {
                 status = "正在获取收藏列表…"
-                val collections = runCatching { api.collectionsList() }.getOrDefault(emptyList())
+                val collections = try {
+                    api.collectionsList()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
                 var names = collections.shuffled()
                     .take(settings.recommendFavCount.coerceAtLeast(1))
                     .map { it.name }
@@ -106,16 +112,24 @@ fun RecommendScreen(
 
                 status = "正在生成推荐…"
                 var polls = 0
+                var completed = false
                 var recommendItems: List<Pair<String, String>> = emptyList()
                 while (isActive && polls < 120) {
                     delay(if (polls < 10) 300L else 1500L)
                     val (state, items, errMsg) = api.recommendPoll(taskId)
                     when (state) {
-                        "completed" -> { recommendItems = items; break }
+                        "completed" -> {
+                            completed = true
+                            recommendItems = items
+                            break
+                        }
                         "failed" -> throw RuntimeException(errMsg.ifEmpty { "推荐任务失败" })
                         else -> status = "正在生成推荐…（${polls + 1}）"
                     }
                     polls++
+                }
+                if (!completed) {
+                    throw RuntimeException("推荐生成超时，请稍后重试")
                 }
                 if (recommendItems.isEmpty()) {
                     throw RuntimeException("推荐结果为空")
@@ -190,7 +204,11 @@ fun RecommendScreen(
                     SongMatcher.sourceDisplayName(settings.recommendSource)
                 }
                 Text(
-                    "源：$recSrcLabel · 过滤DJ/Live/变速",
+                    if (settings.filterJunk) {
+                        "源：$recSrcLabel · 已过滤DJ/Live/变速"
+                    } else {
+                        "源：$recSrcLabel · 未过滤DJ/Live/变速"
+                    },
                     modifier = Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,

@@ -131,7 +131,9 @@ switch($types)   // 根据请求的 Api，执行相应操作
         break;
     case 'bili_stream': // B 站音轨流代理（自动附带 Referer 与 Range 透传，仅校验 BV 号）
         $id = getParam('id');
-        $EXTRA->streamBilibiliAudio($id);
+        $dlFlag = getParam('download') === '1';
+        $dlName = $dlFlag ? getParam('filename', $id . '.m4a') : '';
+        $EXTRA->streamBilibiliAudio($id, $dlName);
         break;
     case 'url':   // 获取歌曲链接
         $id = getParam('id');  // 歌曲ID
@@ -167,46 +169,40 @@ switch($types)   // 根据请求的 Api，执行相应操作
         $id = getParam('id');  // 歌曲ID
         $songName = getParam('name');
         $songArtist = getParam('artist');
+        $bypassCache = (getParam('_t') !== '' || getParam('nocache') === '1');
 
         $cacheKey = md5($id . '|' . $songName . '|' . $songArtist);
+        $fetchLyricFn = function () use ($source, $id, $songName, $songArtist, $EXTRA, $API) {
+            if (ExtraSources::isExtraSource($source)) {
+                return $EXTRA->lyric($source, $id, $songName, $songArtist);
+            }
+            $raw = $API->lyric($id);
+            $dec = json_decode($raw, true);
+            $lrc = (is_array($dec) && isset($dec['lyric'])) ? ExtraSources::cleanLyricText($dec['lyric']) : '';
+            $tlrc = (is_array($dec) && isset($dec['tlyric'])) ? ExtraSources::cleanLyricText($dec['tlyric']) : '';
+            if (!ExtraSources::hasLrcTimestamps($lrc) && $songName !== '') {
+                $fb = $EXTRA->lyricFallbackChain($source, $songName, $songArtist);
+                if ($fb['lyric'] !== '' && (ExtraSources::hasLrcTimestamps($fb['lyric']) || $lrc === '')) {
+                    return json_encode($fb, JSON_UNESCAPED_UNICODE);
+                }
+            }
+            return json_encode(array('lyric' => $lrc, 'tlyric' => $tlrc), JSON_UNESCAPED_UNICODE);
+        };
+
         if(defined('CACHE_PATH')) {
             $cache = CACHE_PATH.$source.'_'.$types.'_'.$cacheKey.'.json';
-
-            if(file_exists($cache)) {   // 缓存存在，则读取缓存
+            $lyricTtl = 7 * 86400; // 7 天过期
+            if(!$bypassCache && file_exists($cache) && (time() - filemtime($cache)) < $lyricTtl) {
                 $data = file_get_contents($cache);
             } else {
-                if (ExtraSources::isExtraSource($source)) {
-                    $data = $EXTRA->lyric($source, $id, $songName, $songArtist);
-                } else {
-                    $data = $API->lyric($id);
-                    $dec = json_decode($data, true);
-                    if ((!is_array($dec) || trim((string)(isset($dec['lyric']) ? $dec['lyric'] : '')) === '') && $songName !== '') {
-                        $fb = $EXTRA->lyricLrclib($songName, $songArtist);
-                        if ($fb['lyric'] !== '') {
-                            $data = json_encode($fb);
-                        }
-                    }
-                }
-
-                // 只缓存链接获取成功的歌曲
+                $data = $fetchLyricFn();
                 $decodedLrc = json_decode($data, true);
                 if(is_array($decodedLrc) && !empty($decodedLrc['lyric'])) {
-                    file_put_contents($cache, $data);
+                    file_put_contents($cache, $data, LOCK_EX);
                 }
             }
         } else {
-            if (ExtraSources::isExtraSource($source)) {
-                $data = $EXTRA->lyric($source, $id, $songName, $songArtist);
-            } else {
-                $data = $API->lyric($id);
-                $dec = json_decode($data, true);
-                if ((!is_array($dec) || trim((string)(isset($dec['lyric']) ? $dec['lyric'] : '')) === '') && $songName !== '') {
-                    $fb = $EXTRA->lyricLrclib($songName, $songArtist);
-                    if ($fb['lyric'] !== '') {
-                        $data = json_encode($fb);
-                    }
-                }
-            }
+            $data = $fetchLyricFn();
         }
 
         echojson($data);
@@ -214,24 +210,31 @@ switch($types)   // 根据请求的 Api，执行相应操作
 
     case 'userlist':    // 获取用户歌单列表
         $uid = getParam('uid');  // 用户ID
-
+        if (!preg_match('/^\d+$/', $uid)) {
+            echojson(json_encode(array('code' => 400, 'playlist' => array())));
+            break;
+        }
+        $userlistTtl = 6 * 3600;
         if(defined('CACHE_PATH')) {
-            $cache = CACHE_PATH.$source.'_'.$types.'_'.$uid.'.json';
+            $cache = CACHE_PATH.$source.'_'.$types.'_'.md5($uid).'.json';
 
-            if(file_exists($cache)) {   // 缓存存在，则读取缓存
+            if(file_exists($cache) && (time() - filemtime($cache)) < $userlistTtl) {
                 $data = file_get_contents($cache);
             } else {
-                $url= 'http://music.163.com/api/user/playlist/?offset=0&limit=1001&uid='.$uid;
-                $data = file_get_contents($url);
-
-                // 只缓存链接获取成功的用户列表
-                if(isset($data) && isset(json_decode($data)->playlist)) {
+                $url= 'http://music.163.com/api/user/playlist/?offset=0&limit=1001&uid='.rawurlencode($uid);
+                $data = @file_get_contents($url);
+                if ($data === false || $data === '') {
+                    $data = json_encode(array('code' => 500, 'playlist' => array()));
+                } elseif(isset(json_decode($data)->playlist)) {
                     file_put_contents($cache, $data);
                 }
             }
         } else {
-            $url= 'http://music.163.com/api/user/playlist/?offset=0&limit=1001&uid='.$uid;
-            $data = file_get_contents($url);
+            $url= 'http://music.163.com/api/user/playlist/?offset=0&limit=1001&uid='.rawurlencode($uid);
+            $data = @file_get_contents($url);
+            if ($data === false || $data === '') {
+                $data = json_encode(array('code' => 500, 'playlist' => array()));
+            }
         }
 
         echojson($data);
@@ -239,11 +242,15 @@ switch($types)   // 根据请求的 Api，执行相应操作
 
     case 'playlist':    // 获取歌单中的歌曲
         $id = getParam('id');  // 歌单ID
-
+        if (!preg_match('/^[0-9A-Za-z_-]+$/', $id)) {
+            echojson('{}');
+            break;
+        }
+        $playlistTtl = 6 * 3600;
         if(defined('CACHE_PATH')) {
-            $cache = CACHE_PATH.$source.'_'.$types.'_'.$id.'.json';
+            $cache = CACHE_PATH.$source.'_'.$types.'_'.md5($id).'.json';
 
-            if(file_exists($cache)) {   // 缓存存在，则读取缓存
+            if(file_exists($cache) && (time() - filemtime($cache)) < $playlistTtl) {
                 $data = file_get_contents($cache);
             } else {
                 $data = $API->format(false)->playlist($id);
@@ -280,9 +287,10 @@ switch($types)   // 根据请求的 Api，执行相应操作
             $targetName = getParam('target_name');
             $targetArtist = getParam('target_artist');
             $aggCacheKey = md5($s . '|' . $perSource . '|' . $filter_vip . '|' . ($filter_junk ? '1' : '0') . '|' . $excludeSource . '|' . $targetName . '|' . $targetArtist);
+            $searchTtl = 1800; // 30 分钟缓存
             if (defined('CACHE_PATH')) {
                 $cache = CACHE_PATH . 'all_search_' . $aggCacheKey . '.json';
-                if (file_exists($cache)) {
+                if (file_exists($cache) && (time() - filemtime($cache)) < $searchTtl) {
                     $data = file_get_contents($cache);
                 } else {
                     $data = $EXTRA->aggregateSearch($s, $perSource, $filter_vip === 'true', $excludeSource, $netease_cookie, $targetName, $targetArtist, $filter_junk);
@@ -298,10 +306,11 @@ switch($types)   // 根据请求的 Api，执行相应操作
             break;
         }
 
+        $searchTtl = 1800;
         if(defined('CACHE_PATH')) {
             $cache = CACHE_PATH.$source.'_'.$types.'_'.md5($s).'_'.$pages.'_'.$limit.'.json';
             
-            if(file_exists($cache)) {   // 缓存存在，则读取缓存
+            if(file_exists($cache) && (time() - filemtime($cache)) < $searchTtl) {   // 缓存存在且未过期，则读取缓存
                 $data = file_get_contents($cache);
             } else {
                 if (ExtraSources::isExtraSource($source) || $source === 'tencent') {
@@ -339,7 +348,7 @@ switch($types)   // 根据请求的 Api，执行相应操作
                         switch ($song['source']) {
                             case 'netease':
                                 // fee=1 是 VIP, fee=4 是付费专辑.
-                                return isset($song['fee']) && $song['fee'] != 1 && $song['fee'] != 4;
+                                return !isset($song['fee']) || ($song['fee'] != 1 && $song['fee'] != 4);
                             case 'tencent':
                                 // pay.pay_play=1 或 payplay=1 表示需要付费
                                 if (isset($song['pay']['pay_play'])) {
@@ -380,10 +389,11 @@ switch($types)   // 根据请求的 Api，执行相应操作
             $commentApi->cookie($netease_cookie);
         }
 
+        $commentsTtl = 12 * 3600;
         if(defined('CACHE_PATH')) {
             $cache = CACHE_PATH.$source.'_'.$types.'_'.md5($id).'_'.$pages.'_'.$limit.'.json';
 
-            if(file_exists($cache)) {   // 缓存存在，则读取缓存
+            if(file_exists($cache) && (time() - filemtime($cache)) < $commentsTtl) {
                 $data = file_get_contents($cache);
             } else {
                 $data = $commentApi->comments($id, [
@@ -443,40 +453,58 @@ switch($types)   // 根据请求的 Api，执行相应操作
         break;
 
     case 'cache':
-        $minute = getParam('minute', 2);   // 删除几分钟之前的文件，默认为 2 分钟
-        $target_path = getParam('target_path', CACHE_PATH); // 目标目录，默认为 CACHE_PATH
-        $file_ext = getParam('file_ext', 'json'); // 文件扩展名，默认为 json
+        $minute = max(1, (int)getParam('minute', 2));   // 至少 1 分钟，禁止负数清空全部文件
+        $defaultCacheDir = defined('CACHE_PATH') ? CACHE_PATH : 'cache/';
+        $rawTarget = trim(getParam('target_path', $defaultCacheDir), '/');
+        // 严格白名单：仅允许清理 cache/ 或 temp/ 目录，防止任意文件删除漏洞
+        $allowedDirs = array(
+            'cache' => defined('CACHE_PATH') ? CACHE_PATH : 'cache/',
+            'temp' => defined('TEMP_PATH') ? TEMP_PATH : 'temp/',
+        );
+        if (!isset($allowedDirs[$rawTarget])) {
+            echojson(json_encode(array('code' => 0, 'msg' => '非法清理目录，仅允许 cache 或 temp')));
+            break;
+        }
+        $target_path = $allowedDirs[$rawTarget];
+        $file_ext = strtolower(getParam('file_ext', 'json'));
+        if (!in_array($file_ext, array('json', 'mp3', 'm4a'), true)) {
+            echojson(json_encode(array('code' => 0, 'msg' => '不支持的文件扩展名')));
+            break;
+        }
 
-        date_default_timezone_set('Asia/Shanghai'); // 如果时区不同请自行设置时区
+        date_default_timezone_set('Asia/Shanghai');
 
-        // 确保目标目录存在且可读写
-        if (!is_dir($target_path)) {
+        $baseReal = realpath($target_path);
+        if (!$baseReal || !is_dir($baseReal)) {
             echojson(json_encode(array('code' => 0, 'msg' => '目标目录不存在或不可访问。')));
             break;
         }
 
         $data = array();
         $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($target_path, RecursiveDirectoryIterator::SKIP_DOTS),
+            new RecursiveDirectoryIterator($baseReal, RecursiveDirectoryIterator::SKIP_DOTS),
             RecursiveIteratorIterator::CHILD_FIRST
         );
 
         foreach ($iterator as $fileinfo) {
-            if ($fileinfo->isFile() && $fileinfo->getExtension() === $file_ext) {
-                $filePath = $fileinfo->getPathname();
+            if ($fileinfo->isFile() && strtolower($fileinfo->getExtension()) === $file_ext) {
+                $filePath = $fileinfo->getRealPath();
+                if (!$filePath || strpos($filePath, $baseReal . DIRECTORY_SEPARATOR) !== 0) {
+                    continue;
+                }
                 if (strtotime('+'.$minute.' minute', $fileinfo->getMTime()) <= time()) {
                     $filetime = date('Y-m-d H:i:s', $fileinfo->getMTime());
-                    if (unlink($filePath)) {
+                    if (@unlink($filePath)) {
                         array_push($data, array(
                             'msg' => '删除成功。',
                             'time' => $filetime,
-                            'file' => $filePath,
+                            'file' => basename($filePath),
                         ));
                     } else {
                         array_push($data, array(
                             'msg' => '删除失败，请检查文件权限或其他问题。',
                             'time' => $filetime,
-                            'file' => $filePath,
+                            'file' => basename($filePath),
                         ));
                     }
                 }
@@ -487,9 +515,10 @@ switch($types)   // 根据请求的 Api，执行相应操作
         break;
 
     case 'collections':
-        $action = getParam('action'); // add, remove, list, check, reorder
+        $action = getParam('action'); // add, remove, list, check, reorder, removed_*, replace
         $id = getParam('id');        // song id
-        $source = getParam('source'); // song source
+        $rawSourceParam = getParam('source');
+        $source = $rawSourceParam !== '' ? ExtraSources::sanitizeSource($rawSourceParam) : '';
         $name = getParam('name');    // song name
         $artist = getParam('artist'); // song artist
         $album = getParam('album');  // song album
@@ -500,42 +529,71 @@ switch($types)   // 根据请求的 Api，执行相应操作
 
         $collectionFile = 'collections/collections.json';
         $removedFile = 'collections/removed.json';   // 因失效被移除的歌曲记录（供查看/恢复/清空）
-
+        $lockFile = 'collections/.collections.lock';
 
         // Ensure collections directory exists with proper permissions for Docker environment
         if (!is_dir('collections')) {
-            // Try to create directory with 0777 permissions to ensure it's writable in Docker
             if (!mkdir('collections', 0777, true)) {
                 $response = array('success' => false, 'message' => '无法创建收藏目录，请确保项目根目录具有写入权限 (chmod 777)');
-                echo json_encode($response);
-                exit();
+                echojson(json_encode($response));
+                break;
             }
         } elseif (!is_writable('collections')) {
-            // If directory exists but is not writable, try to make it writable
-            if (!chmod('collections', 0777)) {
+            if (!@chmod('collections', 0777)) {
                 $response = array('success' => false, 'message' => '收藏目录不可写，请确保项目根目录具有写入权限 (chmod 777)');
-                echo json_encode($response);
-                exit();
+                echojson(json_encode($response));
+                break;
             }
         }
 
-        // Load existing collections
-        $collections = array();
-        if (file_exists($collectionFile)) {
-            $collections = json_decode(file_get_contents($collectionFile), true);
-            if (!$collections) {
-                $collections = array();
+        // 文件锁串行化读改写 + 原子写盘，彻底杜绝并发写覆盖或半写损坏 collections.json
+        $lockFp = @fopen($lockFile, 'c+');
+        if ($lockFp) {
+            @flock($lockFp, LOCK_EX);
+        }
+        $atomicWriteJson = function ($path, $arr) {
+            $tmp = $path . '.tmp.' . getmypid() . '.' . mt_rand(1000, 9999);
+            $payload = json_encode($arr, JSON_UNESCAPED_UNICODE);
+            if ($payload === false) return false;
+            if (@file_put_contents($tmp, $payload, LOCK_EX) === false) return false;
+            if (!@rename($tmp, $path)) {
+                @unlink($tmp);
+                return @file_put_contents($path, $payload, LOCK_EX) !== false;
             }
+            return true;
+        };
+        $readJsonArray = function ($path, &$corrupted) {
+            $corrupted = false;
+            if (!file_exists($path)) return array();
+            $raw = @file_get_contents($path);
+            if ($raw === false || trim($raw) === '') return array();
+            $dec = json_decode($raw, true);
+            if (!is_array($dec)) {
+                $corrupted = true;
+                return array();
+            }
+            return $dec;
+        };
+
+        $collCorrupted = false;
+        $collections = $readJsonArray($collectionFile, $collCorrupted);
+        if ($collCorrupted && !in_array($action, array('list', 'check'), true)) {
+            if ($lockFp) { @flock($lockFp, LOCK_UN); @fclose($lockFp); }
+            echojson(json_encode(array('success' => false, 'message' => '收藏数据文件异常，已中止写入以防数据丢失')));
+            break;
         }
 
         $response = array();
 
         switch($action) {
             case 'add':
-                // Check if song already exists in collections
+                if ($id === '' || $source === '') {
+                    $response = array('success' => false, 'message' => '缺少歌曲 ID 或音源');
+                    break;
+                }
                 $exists = false;
-                foreach($collections as $key => $song) {
-                    if ($song['id'] == $id && $song['source'] == $source) {
+                foreach($collections as $song) {
+                    if ((string)$song['id'] === (string)$id && (string)$song['source'] === (string)$source) {
                         $exists = true;
                         break;
                     }
@@ -548,14 +606,17 @@ switch($types)   // 根据请求的 Api，执行相应操作
                         'artist' => $artist,
                         'album' => $album,
                         'source' => $source,
-                        'url_id' => $url_id,
+                        'url_id' => $url_id !== '' ? $url_id : $id,
                         'pic_id' => $pic_id,
-                        'lyric_id' => $lyric_id,
+                        'lyric_id' => $lyric_id !== '' ? $lyric_id : $id,
                         'pic' => $pic
                     );
                     array_push($collections, $newSong);
-                    file_put_contents($collectionFile, json_encode($collections));
-                    $response = array('success' => true, 'message' => '歌曲已收藏');
+                    if (!$atomicWriteJson($collectionFile, $collections)) {
+                        $response = array('success' => false, 'message' => '收藏文件写入失败，请检查磁盘空间与权限');
+                    } else {
+                        $response = array('success' => true, 'message' => '歌曲已收藏');
+                    }
                 } else {
                     $response = array('success' => false, 'message' => '歌曲已收藏');
                 }
@@ -566,8 +627,8 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 $songRemoved = false;
                 $removedSong = null;
                 foreach($collections as $key => $song) {
-                    if ($song['id'] == $id && $song['source'] == $source) {
-                        $removedSong = $song;    // 先留存完整信息，删除成功后写入清除记录
+                    if ((string)$song['id'] === (string)$id && (string)$song['source'] === (string)$source) {
+                        $removedSong = $song;
                         array_splice($collections, $key, 1);
                         $songRemoved = true;
                         break;
@@ -575,24 +636,26 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 }
 
                 if ($songRemoved) {
-                    file_put_contents($collectionFile, json_encode($collections));
+                    if (!$atomicWriteJson($collectionFile, $collections)) {
+                        $response = array('success' => false, 'message' => '收藏文件写入失败，请检查磁盘空间与权限');
+                        break;
+                    }
 
-                    // 因失效被清除的歌写入清除记录（同 id+source 去重，保留最新一条）
+                    // 因失效被清除的歌写入清除记录（同 id+source 去重，保留最新一条；removed.json 损坏时中止写入）
                     if ($reason === 'failed' && $removedSong) {
-                        $removedList = array();
-                        if (file_exists($removedFile)) {
-                            $removedList = json_decode(file_get_contents($removedFile), true);
-                            if (!is_array($removedList)) $removedList = array();
-                        }
-                        foreach($removedList as $k => $s) {
-                            if ($s['id'] == $id && $s['source'] == $source) {
-                                array_splice($removedList, $k, 1);
-                                break;
+                        $remCorrupt = false;
+                        $removedList = $readJsonArray($removedFile, $remCorrupt);
+                        if (!$remCorrupt) {
+                            foreach($removedList as $k => $s) {
+                                if ((string)$s['id'] === (string)$id && (string)$s['source'] === (string)$source) {
+                                    array_splice($removedList, $k, 1);
+                                    break;
+                                }
                             }
+                            $removedSong['removed_at'] = time();
+                            array_push($removedList, $removedSong);
+                            $atomicWriteJson($removedFile, $removedList);
                         }
-                        $removedSong['removed_at'] = time();
-                        array_push($removedList, $removedSong);
-                        file_put_contents($removedFile, json_encode($removedList));
                     }
 
                     $response = array('success' => true, 'message' => '歌曲已取消收藏');
@@ -609,7 +672,7 @@ switch($types)   // 根据请求的 Api，执行相应操作
             case 'check':
                 $isCollected = false;
                 foreach($collections as $song) {
-                    if ($song['id'] == $id && $song['source'] == $source) {
+                    if ((string)$song['id'] === (string)$id && (string)$song['source'] === (string)$source) {
                         $isCollected = true;
                         break;
                     }
@@ -618,31 +681,42 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 break;
 
             case 'reorder':
-                // 重新排序收藏列表
-                $reorderedCollections = getParam('collections', null);
-                if ($reorderedCollections !== null) {
-                    $reorderedCollections = json_decode($reorderedCollections, true);
+                // 重新排序收藏列表（仅按客户端提供的 id+source 重排服务端存量记录，防止篡改字段）
+                $rawReordered = getParam('collections', '');
+                if ($rawReordered !== '') {
+                    $reorderedCollections = json_decode($rawReordered, true);
                     if (is_array($reorderedCollections)) {
-                        // 验证传入的收藏列表与现有收藏列表包含相同的歌曲
+                        $byKey = array();
                         $existingIds = array();
                         foreach($collections as $song) {
-                            $existingIds[] = $song['id'] . '_' . $song['source'];
+                            $k = (string)$song['id'] . "\0" . (string)$song['source'];
+                            $existingIds[] = $k;
+                            $byKey[$k] = $song;
                         }
 
                         $newIds = array();
+                        $trustedOrdered = array();
                         foreach($reorderedCollections as $song) {
-                            $newIds[] = $song['id'] . '_' . $song['source'];
+                            if (!is_array($song)) continue;
+                            $k = (string)(isset($song['id']) ? $song['id'] : '') . "\0" . (string)(isset($song['source']) ? $song['source'] : '');
+                            $newIds[] = $k;
+                            if (isset($byKey[$k])) {
+                                $trustedOrdered[] = $byKey[$k];
+                            }
                         }
 
-                        // 检查两个数组是否包含相同的歌曲
-                        sort($existingIds);
-                        sort($newIds);
+                        $sortedExisting = $existingIds;
+                        $sortedNew = $newIds;
+                        sort($sortedExisting);
+                        sort($sortedNew);
 
-                        if ($existingIds === $newIds) {
-                            // 客户端发来的是“显示序”（最新在前），落盘前反转回文件序（最早在前），
-                            // 保持与 list 的 array_reverse 读写对称，用户手动排序不会被翻转
-                            file_put_contents($collectionFile, json_encode(array_reverse($reorderedCollections)));
-                            $response = array('success' => true, 'message' => '收藏列表排序已保存');
+                        if ($sortedExisting === $sortedNew && count($trustedOrdered) === count($collections)) {
+                            // 客户端发来的是“显示序”（最新在前），落盘前反转回文件序（最早在前）
+                            if (!$atomicWriteJson($collectionFile, array_reverse($trustedOrdered))) {
+                                $response = array('success' => false, 'message' => '收藏排序写入失败，请检查磁盘空间与权限');
+                            } else {
+                                $response = array('success' => true, 'message' => '收藏列表排序已保存');
+                            }
                         } else {
                             $response = array('success' => false, 'message' => '排序数据不一致');
                         }
@@ -655,19 +729,19 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 break;
 
             case 'removed_list':    // 查看因失效被清除的歌曲记录（最新在前）
-                $removedList = array();
-                if (file_exists($removedFile)) {
-                    $removedList = json_decode(file_get_contents($removedFile), true);
-                    if (!is_array($removedList)) $removedList = array();
-                }
+                $remCorrupt = false;
+                $removedList = $readJsonArray($removedFile, $remCorrupt);
                 $response = array('success' => true, 'removed' => array_reverse($removedList));
                 break;
 
             case 'removed_add':  // 补写清除记录（普通取消收藏后，前端探活确认失效时调用）
-                // 仍在收藏中的不记录（避免“取消后马上重新收藏”的竞态写入无用记录）
+                if ($id === '' || $source === '') {
+                    $response = array('success' => false, 'message' => '缺少歌曲 ID 或音源');
+                    break;
+                }
                 $inCollection = false;
                 foreach($collections as $song) {
-                    if ($song['id'] == $id && $song['source'] == $source) {
+                    if ((string)$song['id'] === (string)$id && (string)$song['source'] === (string)$source) {
                         $inCollection = true;
                         break;
                     }
@@ -677,14 +751,14 @@ switch($types)   // 根据请求的 Api，执行相应操作
                     break;
                 }
 
-                $removedList = array();
-                if (file_exists($removedFile)) {
-                    $removedList = json_decode(file_get_contents($removedFile), true);
-                    if (!is_array($removedList)) $removedList = array();
+                $remCorrupt = false;
+                $removedList = $readJsonArray($removedFile, $remCorrupt);
+                if ($remCorrupt) {
+                    $response = array('success' => false, 'message' => '清除记录文件异常，已中止写入以防数据丢失');
+                    break;
                 }
-                // 同 id+source 去重后追加（刷新时间戳），与 remove+reason=failed 的记录口径一致
                 foreach($removedList as $k => $s) {
-                    if ($s['id'] == $id && $s['source'] == $source) {
+                    if ((string)$s['id'] === (string)$id && (string)$s['source'] === (string)$source) {
                         array_splice($removedList, $k, 1);
                         break;
                     }
@@ -695,52 +769,63 @@ switch($types)   // 根据请求的 Api，执行相应操作
                     'artist' => $artist,
                     'album' => $album,
                     'source' => $source,
-                    'url_id' => $url_id,
+                    'url_id' => $url_id !== '' ? $url_id : $id,
                     'pic_id' => $pic_id,
-                    'lyric_id' => $lyric_id,
+                    'lyric_id' => $lyric_id !== '' ? $lyric_id : $id,
                     'pic' => $pic,
                     'removed_at' => time()
                 ));
-                file_put_contents($removedFile, json_encode($removedList));
-                $response = array('success' => true, 'message' => '已写入清除记录');
+                if (!$atomicWriteJson($removedFile, $removedList)) {
+                    $response = array('success' => false, 'message' => '清除记录写入失败');
+                } else {
+                    $response = array('success' => true, 'message' => '已写入清除记录');
+                }
                 break;
 
             case 'removed_clear':   // 清空清除记录（不影响收藏本身）
-                file_put_contents($removedFile, json_encode(array()));
-                $response = array('success' => true, 'message' => '清除记录已清空');
+                if (!$atomicWriteJson($removedFile, array())) {
+                    $response = array('success' => false, 'message' => '清空清除记录失败');
+                } else {
+                    $response = array('success' => true, 'message' => '清除记录已清空');
+                }
                 break;
 
             case 'removed_remove':  // 删除单条清除记录（不恢复到收藏）
-                $removedList = array();
-                if (file_exists($removedFile)) {
-                    $removedList = json_decode(file_get_contents($removedFile), true);
-                    if (!is_array($removedList)) $removedList = array();
+                $remCorrupt = false;
+                $removedList = $readJsonArray($removedFile, $remCorrupt);
+                if ($remCorrupt) {
+                    $response = array('success' => false, 'message' => '清除记录文件异常，已中止写入以防数据丢失');
+                    break;
                 }
                 $recordRemoved = false;
                 foreach($removedList as $key => $song) {
-                    if ($song['id'] == $id && $song['source'] == $source) {
+                    if ((string)$song['id'] === (string)$id && (string)$song['source'] === (string)$source) {
                         array_splice($removedList, $key, 1);
                         $recordRemoved = true;
                         break;
                     }
                 }
                 if ($recordRemoved) {
-                    file_put_contents($removedFile, json_encode($removedList));
-                    $response = array('success' => true, 'message' => '记录已删除');
+                    if (!$atomicWriteJson($removedFile, $removedList)) {
+                        $response = array('success' => false, 'message' => '清除记录写入失败');
+                    } else {
+                        $response = array('success' => true, 'message' => '记录已删除');
+                    }
                 } else {
                     $response = array('success' => false, 'message' => '记录中不存在该歌曲');
                 }
                 break;
 
             case 'removed_restore': // 从清除记录恢复歌曲到收藏（并删除该条记录）
-                $removedList = array();
-                if (file_exists($removedFile)) {
-                    $removedList = json_decode(file_get_contents($removedFile), true);
-                    if (!is_array($removedList)) $removedList = array();
+                $remCorrupt = false;
+                $removedList = $readJsonArray($removedFile, $remCorrupt);
+                if ($remCorrupt) {
+                    $response = array('success' => false, 'message' => '清除记录文件异常，已中止恢复以防数据丢失');
+                    break;
                 }
                 $restoreSong = null;
                 foreach($removedList as $key => $song) {
-                    if ($song['id'] == $id && $song['source'] == $source) {
+                    if ((string)$song['id'] === (string)$id && (string)$song['source'] === (string)$source) {
                         $restoreSong = $song;
                         array_splice($removedList, $key, 1);
                         break;
@@ -751,22 +836,26 @@ switch($types)   // 根据请求的 Api，执行相应操作
                     break;
                 }
 
-                // 恢复写入前去掉记录用的时间戳字段
                 unset($restoreSong['removed_at']);
 
-                // 若收藏中已存在（比如手动重新收藏过），跳过写入，只清记录
                 $exists = false;
                 foreach($collections as $song) {
-                    if ($song['id'] == $id && $song['source'] == $source) {
+                    if ((string)$song['id'] === (string)$id && (string)$song['source'] === (string)$source) {
                         $exists = true;
                         break;
                     }
                 }
                 if (!$exists) {
                     array_push($collections, $restoreSong);
-                    file_put_contents($collectionFile, json_encode($collections));
+                    if (!$atomicWriteJson($collectionFile, $collections)) {
+                        $response = array('success' => false, 'message' => '收藏文件写入失败');
+                        break;
+                    }
                 }
-                file_put_contents($removedFile, json_encode($removedList));
+                if (!$atomicWriteJson($removedFile, $removedList)) {
+                    $response = array('success' => false, 'message' => '清除记录更新失败');
+                    break;
+                }
 
                 $response = array('success' => true, 'message' => $exists ? '歌曲已在收藏中，已删除该记录' : '已恢复到收藏');
                 break;
@@ -774,7 +863,7 @@ switch($types)   // 根据请求的 Api，执行相应操作
             case 'replace': // 原位替换失效歌曲（不打乱收藏顺序，旧歌归档到 removed.json；也支持从失效记录替换并重新收藏）
                 $old_id = getParam('old_id');
                 $raw_old_source = getParam('old_source');
-                $raw_new_source = getParam('source');
+                $raw_new_source = $rawSourceParam;
                 $from_removed = getParam('from_removed') === '1';
 
                 if ($id === '' || $raw_new_source === '' || $old_id === '' || $raw_old_source === '') {
@@ -795,10 +884,11 @@ switch($types)   // 根据请求的 Api，执行相应操作
                     'pic' => $pic
                 );
 
-                $removedList = array();
-                if (file_exists($removedFile)) {
-                    $removedList = json_decode(file_get_contents($removedFile), true);
-                    if (!is_array($removedList)) $removedList = array();
+                $remCorrupt = false;
+                $removedList = $readJsonArray($removedFile, $remCorrupt);
+                if ($remCorrupt) {
+                    $response = array('success' => false, 'message' => '清除记录文件异常，已中止替换以防数据丢失');
+                    break;
                 }
 
                 // 检查新歌是否已在收藏中
@@ -811,10 +901,12 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 }
 
                 if ($from_removed) {
-                    // 从失效清除记录替换：加入收藏（去重）并删除该条清除记录
                     if ($newExistsIdx < 0) {
                         array_push($collections, $newSong);
-                        file_put_contents($collectionFile, json_encode($collections));
+                        if (!$atomicWriteJson($collectionFile, $collections)) {
+                            $response = array('success' => false, 'message' => '收藏文件写入失败');
+                            break;
+                        }
                     }
                     foreach ($removedList as $k => $rItem) {
                         if ((string)$rItem['id'] === (string)$old_id && (string)$rItem['source'] === (string)$old_source) {
@@ -822,10 +914,12 @@ switch($types)   // 根据请求的 Api，执行相应操作
                             break;
                         }
                     }
-                    file_put_contents($removedFile, json_encode($removedList));
+                    if (!$atomicWriteJson($removedFile, $removedList)) {
+                        $response = array('success' => false, 'message' => '清除记录更新失败');
+                        break;
+                    }
                     $response = array('success' => true, 'message' => $newExistsIdx >= 0 ? '新音源已在收藏中，已清理原失效记录' : '已替换为新音源并加入收藏');
                 } else {
-                    // 从收藏列表原位替换：保持顺序，把旧失效歌写入 removed.json 兜底
                     $oldIdx = -1;
                     $oldSong = null;
                     foreach ($collections as $k => $sItem) {
@@ -836,23 +930,25 @@ switch($types)   // 根据请求的 Api，执行相应操作
                         }
                     }
                     if ($oldIdx < 0) {
-                        // 旧歌已不在收藏中，直接追加新歌
                         if ($newExistsIdx < 0) {
                             array_push($collections, $newSong);
-                            file_put_contents($collectionFile, json_encode($collections));
+                            if (!$atomicWriteJson($collectionFile, $collections)) {
+                                $response = array('success' => false, 'message' => '收藏文件写入失败');
+                                break;
+                            }
                         }
                         $response = array('success' => true, 'message' => '已将新音源加入收藏');
                     } else {
                         if ($newExistsIdx >= 0 && $newExistsIdx !== $oldIdx) {
-                            // 新歌已在收藏其他位置，移除旧失效条目即可
                             array_splice($collections, $oldIdx, 1);
                         } else {
-                            // 原位替换，保留原收藏顺序
                             $collections[$oldIdx] = $newSong;
                         }
-                        file_put_contents($collectionFile, json_encode($collections));
+                        if (!$atomicWriteJson($collectionFile, $collections)) {
+                            $response = array('success' => false, 'message' => '收藏文件写入失败');
+                            break;
+                        }
 
-                        // 旧失效歌归档至 removed.json（同 id+source 去重）
                         if ($oldSong !== null && !((string)$old_id === (string)$id && (string)$old_source === (string)$source)) {
                             foreach ($removedList as $k => $rItem) {
                                 if ((string)$rItem['id'] === (string)$old_id && (string)$rItem['source'] === (string)$old_source) {
@@ -862,7 +958,7 @@ switch($types)   // 根据请求的 Api，执行相应操作
                             }
                             $oldSong['removed_at'] = time();
                             array_push($removedList, $oldSong);
-                            file_put_contents($removedFile, json_encode($removedList));
+                            $atomicWriteJson($removedFile, $removedList);
                         }
                         $response = array('success' => true, 'message' => '已原位替换为新音源');
                     }
@@ -873,7 +969,11 @@ switch($types)   // 根据请求的 Api，执行相应操作
                 $response = array('success' => false, 'message' => 'Invalid action');
         }
 
-        echojson(json_encode($response));
+        if ($lockFp) {
+            @flock($lockFp, LOCK_UN);
+            @fclose($lockFp);
+        }
+        echojson(json_encode($response, JSON_UNESCAPED_UNICODE));
         break;
 
     default:
@@ -930,7 +1030,14 @@ function checkfunc($f,$m = false) {
  */
 function getParam($key, $default='')
 {
-    return trim($key && is_string($key) ? (isset($_POST[$key]) ? $_POST[$key] : (isset($_GET[$key]) ? $_GET[$key] : $default)) : $default);
+    if (!$key || !is_string($key)) {
+        return $default;
+    }
+    $raw = isset($_POST[$key]) ? $_POST[$key] : (isset($_GET[$key]) ? $_GET[$key] : null);
+    if ($raw === null) {
+        return $default;
+    }
+    return is_scalar($raw) ? trim((string)$raw) : $default;
 }
 
 /**

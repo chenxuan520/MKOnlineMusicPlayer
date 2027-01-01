@@ -40,13 +40,13 @@ npm install
 npm i -g edgeone
 
 # 关联云端项目（拉取 KV 与环境变量）
-edgeone pages link
+edgeone makers link
 
 # 本地预览
 npm run dev
 
-# 手动部署
-npm run deploy
+# 手动部署（中国大陆节点）
+npm run deploy -- -a chinese-mainland
 ```
 
 ## 迁移原 PHP 服务器的收藏数据

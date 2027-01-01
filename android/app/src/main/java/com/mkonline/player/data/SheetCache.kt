@@ -26,46 +26,44 @@ object SheetCache {
 
     /** 由 AppContainer 创建时调用一次，加载磁盘缓存。 */
     fun init(context: Context) {
-        if (sp != null) return
-        sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp?.getString(KEY_MAP, null)?.let { raw ->
-            runCatching {
-                val obj = JSONObject(raw)
-                for (key in obj.keys()) {
-                    obj.optJSONObject(key)?.let { o ->
-                        val name = o.optString("name")
-                        val cover = o.optString("cover")
-                        if (name.isNotEmpty()) mem[key] = SheetMetaLite(name, cover)
+        synchronized(mem) {
+            if (sp != null) return
+            sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            sp?.getString(KEY_MAP, null)?.let { raw ->
+                runCatching {
+                    val obj = JSONObject(raw)
+                    for (key in obj.keys()) {
+                        obj.optJSONObject(key)?.let { o ->
+                            val name = o.optString("name")
+                            val cover = o.optString("cover")
+                            if (name.isNotEmpty()) mem[key] = SheetMetaLite(name, cover)
+                        }
                     }
                 }
             }
         }
     }
 
-    fun get(id: String): SheetMetaLite? = mem[id]
+    fun get(id: String): SheetMetaLite? = synchronized(mem) { mem[id] }
 
     fun put(id: String, name: String, cover: String) {
-        if (mem.size >= MAX_SIZE) {
-            // LinkedHashMap 按插入序，删掉最老的一个
-            mem.keys.firstOrNull()?.let { mem.remove(it) }
-        }
-        mem[id] = SheetMetaLite(name, cover)
-        persist()
-    }
-
-    private fun persist() {
-        val obj = JSONObject()
-        // 加锁防多线程 put 时 ConcurrentModificationException
         synchronized(mem) {
-            mem.forEach { (k, v) ->
-                obj.put(k, JSONObject().put("name", v.name).put("cover", v.cover))
+            if (!mem.containsKey(id) && mem.size >= MAX_SIZE) {
+                mem.keys.firstOrNull()?.let { mem.remove(it) }
             }
+            mem[id] = SheetMetaLite(name, cover)
+            val snapshot = JSONObject()
+            mem.forEach { (k, v) ->
+                snapshot.put(k, JSONObject().put("name", v.name).put("cover", v.cover))
+            }
+            sp?.edit()?.putString(KEY_MAP, snapshot.toString())?.apply()
         }
-        sp?.edit()?.putString(KEY_MAP, obj.toString())?.apply()
     }
 
     fun clear() {
-        mem.clear()
-        sp?.edit()?.remove(KEY_MAP)?.apply()
+        synchronized(mem) {
+            mem.clear()
+            sp?.edit()?.remove(KEY_MAP)?.apply()
+        }
     }
 }

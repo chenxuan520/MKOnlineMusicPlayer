@@ -12,6 +12,8 @@ object SongMatcher {
     private val NORM_REGEX = Regex("""[\s\-_()（）【】\[\]《》'",，.。!！?？·~～|｜/\\]+""")
     private val DJ_WORD_REGEX = Regex("""(?<![a-z])dj(?![a-z])""", RegexOption.IGNORE_CASE)
     private val LIVE_WORD_REGEX = Regex("""(?<![a-z])live(?![a-z])""", RegexOption.IGNORE_CASE)
+    private val KTV_WORD_REGEX = Regex("""(?<![a-z0-9])ktv(?![a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val EIGHT_D_WORD_REGEX = Regex("""(?<![a-z0-9])8d(?![a-z0-9])""", RegexOption.IGNORE_CASE)
 
     private val HEAVY_GROUPS = listOf(
         // DJ / 慢摇 / Remix 族
@@ -28,11 +30,13 @@ object SongMatcher {
         listOf("伴奏", "ktv", "消音", "纯伴奏", "instrumental", "3d环绕", "8d", "环绕版", "搞笑版", "鬼畜", "恶搞", "铃声", "片段", "试听版", "高潮版"),
     )
 
-    private val MILD_KEYWORDS = listOf("翻唱", "cover", "原唱")
+    private val MILD_KEYWORDS = listOf("翻唱", "cover")
 
     private fun containsKeyword(text: String, kw: String): Boolean = when (kw) {
         "dj" -> DJ_WORD_REGEX.containsMatchIn(text)
         "live" -> LIVE_WORD_REGEX.containsMatchIn(text)
+        "ktv" -> KTV_WORD_REGEX.containsMatchIn(text)
+        "8d" -> EIGHT_D_WORD_REGEX.containsMatchIn(text)
         else -> text.contains(kw)
     }
 

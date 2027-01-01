@@ -69,16 +69,46 @@ export function decodeHtmlEntities(raw: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
     .replace(/\u00a0/g, ' ');
   s = s.replace(/&#(\d+);/g, (_m, dec) => {
     const cp = Number.parseInt(dec, 10);
     return Number.isFinite(cp) && cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
   });
+  s = s.replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+    const cp = Number.parseInt(hex, 16);
+    return Number.isFinite(cp) && cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+  });
   return s.replace(/\s+/g, ' ').trim();
 }
 
-/** 将酷我单引号伪 JSON 安全转为标准双引号 JSON，兼容歌名中的英文撇号（如 Don't）。 */
+/** 解码歌词 HTML 实体并剔除 UTF-8 BOM，同时保留换行结构。 */
+export function cleanLyricText(raw: string): string {
+  let s = (raw || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  s = s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
+    .replace(/\u00a0/g, ' ');
+  s = s.replace(/&#(\d+);/g, (_m, dec) => {
+    const cp = Number.parseInt(dec, 10);
+    return Number.isFinite(cp) && cp >= 10 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+  });
+  s = s.replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+    const cp = Number.parseInt(hex, 16);
+    return Number.isFinite(cp) && cp >= 10 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+  });
+  return s.trim();
+}
+
+export function hasLrcTimestamps(lrc: string): boolean {
+  return /\[\d{1,3}:\d{1,2}(?:[.:]\d+)?\]/.test(lrc || '');
+}
+
+/** 将酷我单引号伪 JSON 安全转为标准双引号 JSON，兼容歌名中的英文撇号与非法反斜杠转义（如 \&）。 */
 export function kuwoSingleQuotedToJson(raw: string): string {
   let out = '';
   let inStr = false;
@@ -87,7 +117,23 @@ export function kuwoSingleQuotedToJson(raw: string): string {
     if (inStr) {
       if (ch === '\\' && i + 1 < raw.length) {
         const next = raw[i + 1];
-        out += next === "'" ? "'" : '\\' + next;
+        if (next === "'") {
+          out += "'";
+        } else if (
+          next === '"' ||
+          next === '\\' ||
+          next === '/' ||
+          next === 'b' ||
+          next === 'f' ||
+          next === 'n' ||
+          next === 'r' ||
+          next === 't' ||
+          (next === 'u' && /^[0-9a-fA-F]{4}/.test(raw.slice(i + 2, i + 6)))
+        ) {
+          out += '\\' + next;
+        } else {
+          out += '\\\\' + next;
+        }
         i++;
         continue;
       }
@@ -120,17 +166,57 @@ export function kuwoSingleQuotedToJson(raw: string): string {
   return out;
 }
 
-export function cleanTitleForLyric(title: string): string {
-  const s = (title || '').trim();
-  const book = /《([^》]+)》/.exec(s);
-  if (book && book[1].trim()) return book[1].trim();
-  return s
-    .replace(/【[^】]*】/g, ' ')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\([^)]*\)/g, ' ')
-    .replace(/（[^）]*）/g, ' ')
+export function parseTitleAndArtistForLyric(source: string, name: string, artist = ''): [string, string] {
+  const rawName = (name || '').trim();
+  const rawArtist = (artist || '').trim();
+  let effectiveArtist = source === 'bilibili' ? '' : rawArtist;
+  let cleanName = rawName;
+
+  const book = /《([^》]+)》/.exec(rawName);
+  if (book && book[1].trim()) {
+    cleanName = book[1].trim();
+    if (!effectiveArtist) {
+      const outside = rawName
+        .replace(book[0], ' ')
+        .replace(/【[^】]*】|\[[^\]]*\]|\([^)]*\)|（[^）]*）/g, ' ')
+        .replace(/[｜|/\-—–]+/g, ' ')
+        .replace(/(?<![a-z0-9])(hi-?res|flac|mv|4k|8k|hq|sq|official|video|audio|lyrics?|hd|hdr|1080p|60fps)(?![a-z0-9])/gi, ' ')
+        .replace(/(无损音质|无损|纯享版?|完整版|歌词版?|循环歌曲|单曲循环|高清修复|修复版|动态歌词|官方)/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (outside && outside.length <= 16) {
+        effectiveArtist = outside;
+      }
+    }
+    return [cleanName, effectiveArtist];
+  }
+
+  let stripped = rawName
+    .replace(/【[^】]*】|\[[^\]]*\]|\([^)]*\)|（[^）]*）/g, ' ')
+    .replace(/[｜|].*$/g, ' ')
+    .replace(/(?<![a-z0-9])(hi-?res|flac|mv|4k|8k|hq|sq|official|video|audio|lyrics?|hd|hdr|1080p|60fps)(?![a-z0-9])/gi, ' ')
+    .replace(/(无损音质|无损|纯享版?|完整版|歌词版?|循环歌曲|单曲循环|高清修复|修复版|动态歌词|官方)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  if (!stripped) {
+    const inner = /[【\[（(]([^】\]）)]+)[】\]）)]/.exec(rawName);
+    if (inner && inner[1].trim()) stripped = inner[1].trim();
+  }
+  if (stripped) cleanName = stripped;
+
+  if (!effectiveArtist) {
+    // 要求 ASCII 连字符 '-' 两侧至少带空白（或中文长破折号），防止把 Anti-Hero / Bye-Bye 英文复合词错拆
+    const split = /^(.{1,24}?)(?:\s+-\s+|\s*[—–]\s*)(.{1,48})$/.exec(cleanName);
+    if (split) {
+      effectiveArtist = split[1].trim();
+      cleanName = split[2].trim();
+    }
+  }
+  return [cleanName.trim(), effectiveArtist.trim()];
+}
+
+export function cleanTitleForLyric(title: string): string {
+  return parseTitleAndArtistForLyric('', title, '')[0];
 }
 
 export function formatEpoch(ts: number): string {
@@ -239,12 +325,14 @@ export function filterVipSongs(songs: SongSearchItem[]): SongSearchItem[] {
 export class MusicEngine {
   private readonly gdApiUrl: string;
   private readonly neteaseCookie: string;
+  private readonly cacheTtlSeconds: number;
   private readonly storage?: StorageAdapter;
   private readonly fetcher: typeof fetch;
 
   constructor(config: AppConfig, storage?: StorageAdapter, fetcher?: typeof fetch) {
     this.gdApiUrl = (config.gdMusicApi || '').trim() || DEFAULT_GD_API;
     this.neteaseCookie = sanitizeHeaderValue(config.neteaseCookie || '');
+    this.cacheTtlSeconds = config.cacheTtlSeconds;
     this.storage = storage;
     this.fetcher = fetcher ?? ((input, init) => fetch(input, init));
   }
@@ -461,7 +549,7 @@ export class MusicEngine {
     }
   }
 
-  // ---------- 统一歌词（含 LRCLIB 兜底） ----------
+  // ---------- 统一歌词（三级兜底：原源 → 网易云免费歌词 → LRCLIB） ----------
 
   async lyric(source: string, id: string, name = '', artist = ''): Promise<SongLyricResult> {
     let res: SongLyricResult = { lyric: '', tlyric: '' };
@@ -488,9 +576,15 @@ export class MusicEngine {
       case 'audius':
         break;
     }
-    if (!res.lyric.trim() && name.trim()) {
-      const fb = await this.lyricLrclib(name, artist);
-      if (fb.lyric) res = fb;
+    res = {
+      lyric: cleanLyricText(res.lyric),
+      tlyric: cleanLyricText(res.tlyric),
+    };
+    if (!hasLrcTimestamps(res.lyric) && name.trim()) {
+      const fb = await this.lyricFallbackChain(source, name, artist);
+      if (fb.lyric && (hasLrcTimestamps(fb.lyric) || !res.lyric)) {
+        res = fb;
+      }
     }
     return res;
   }
@@ -524,20 +618,24 @@ export class MusicEngine {
   }
 
   async userlist(uid: string): Promise<string> {
-    const url = `https://music.163.com/api/user/playlist/?offset=0&limit=1001&uid=${encodeURIComponent(uid)}`;
+    if (!DIGITS_REGEX.test((uid || '').trim())) {
+      return JSON.stringify({ code: 400, playlist: [] });
+    }
+    const url = `https://music.163.com/api/user/playlist/?offset=0&limit=1001&uid=${encodeURIComponent(uid.trim())}`;
     const res = await this.httpText(url, {
       headers: {
         Referer: 'https://music.163.com/',
+        Cookie: this.neteaseCookie || DEFAULT_NETEASE_COOKIE,
         'X-Real-IP': randomChinaIp(),
       },
       timeoutMs: 10_000,
     });
-    if (res.status !== 200 || !res.text) return '{}';
+    if (res.status !== 200 || !res.text) return JSON.stringify({ code: 500, playlist: [] });
     try {
       const parsed = JSON.parse(res.text);
       return JSON.stringify(parsed);
     } catch {
-      return '{}';
+      return JSON.stringify({ code: 500, playlist: [] });
     }
   }
 
@@ -611,8 +709,10 @@ export class MusicEngine {
   }
 
   private async commentsNetease(id: string, page: number, limit: number): Promise<CommentsResult> {
-    const data = await this.neteaseWeapi(`https://music.163.com/weapi/v1/resource/comments/R_SO_4_${id}`, {
-      rid: `R_SO_4_${id}`,
+    const cleanId = (id || '').trim();
+    if (!DIGITS_REGEX.test(cleanId)) return { hot_comment: [], comment: [] };
+    const data = await this.neteaseWeapi(`https://music.163.com/weapi/v1/resource/comments/R_SO_4_${cleanId}`, {
+      rid: `R_SO_4_${cleanId}`,
       offset: (page - 1) * limit,
       total: 'true',
       limit,
@@ -718,16 +818,18 @@ export class MusicEngine {
     for (const item of list) {
       if (!item || !item.mid) continue;
       const mid = String(item.mid);
+      const cover = upgradeHttps(String(item.cover || ''));
+      const albumMid = /T002R\d+x\d+M000([0-9A-Za-z]+)/.exec(cover)?.[1] ?? '';
       out.push({
         id: mid,
         name: String(item.song || ''),
         artist: item.singer ? [String(item.singer)] : [],
         album: String(item.album || ''),
-        pic_id: mid,
+        pic_id: albumMid,
         url_id: mid,
         lyric_id: mid,
         source: 'tencent',
-        pic: upgradeHttps(String(item.cover || '')),
+        pic: cover,
         pay: { pay_play: item.pay === '付费' ? 1 : 0 },
       });
     }
@@ -781,14 +883,19 @@ export class MusicEngine {
     if (vkeyRes.status !== 200 || !vkeyRes.text) return { url: '', size: 0, br: -1 };
     try {
       const vdata = JSON.parse(vkeyRes.text)?.req_0?.data;
-      const sip = String(vdata?.sip?.[0] || '');
+      const sipList: unknown[] = Array.isArray(vdata?.sip) ? vdata.sip : [];
+      const sip =
+        (sipList.find((s): s is string => typeof s === 'string' && s.trim().length > 0) || '').trim() ||
+        'https://ws.stream.qqmusic.qq.com/';
       const infos = vdata?.midurlinfo;
-      if (!sip || !Array.isArray(infos)) return { url: '', size: 0, br: -1 };
+      if (!Array.isArray(infos)) return { url: '', size: 0, br: -1 };
       for (let i = 0; i < qualities.length; i++) {
         const q = qualities[i];
         const sizeVal = Number(file[q.sizeKey] || 0);
         if (sizeVal > 0 && q.br <= br && infos[i]?.vkey && infos[i]?.purl) {
-          return { url: sip + String(infos[i].purl), size: sizeVal, br: q.br };
+          const purl = String(infos[i].purl);
+          const fullUrl = /^https?:\/\//i.test(purl) ? purl : sip + purl;
+          return { url: fullUrl, size: sizeVal, br: q.br };
         }
       }
     } catch {
@@ -810,8 +917,8 @@ export class MusicEngine {
     try {
       const parsed = JSON.parse(res.text.slice(start, end + 1));
       return {
-        lyric: base64ToUtf8(String(parsed.lyric || '')),
-        tlyric: base64ToUtf8(String(parsed.trans || '')),
+        lyric: cleanLyricText(base64ToUtf8(String(parsed.lyric || ''))),
+        tlyric: cleanLyricText(base64ToUtf8(String(parsed.trans || ''))),
       };
     } catch {
       return { lyric: '', tlyric: '' };
@@ -820,13 +927,16 @@ export class MusicEngine {
 
   private async commentsTencent(id: string, page: number, limit: number): Promise<CommentsResult> {
     const tHeaders = { Referer: 'https://y.qq.com/', Cookie: DEFAULT_TENCENT_COOKIE };
-    const htmlRes = await this.httpText(`https://y.qq.com/n/yqq/song/${encodeURIComponent(id)}.html`, {
-      headers: tHeaders,
-      timeoutMs: 10_000,
-    });
-    const m = /data-id="(\d+?)"/.exec(htmlRes.text);
-    if (!m) return { hot_comment: [], comment: [] };
-    const topId = m[1];
+    // 通过单曲元数据 API 取数字 songid（替代已下线的 y.qq.com/n/yqq/song/<id>.html data-id 解析）
+    const singleUrl = `https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=${encodeURIComponent(id)}&platform=yqq&format=json`;
+    const singleRes = await this.httpText(singleUrl, { headers: tHeaders, timeoutMs: 10_000 });
+    let topId = '';
+    try {
+      topId = String(JSON.parse(singleRes.text)?.data?.[0]?.id || '');
+    } catch {
+      topId = '';
+    }
+    if (!DIGITS_REGEX.test(topId)) return { hot_comment: [], comment: [] };
     const cUrl = `https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?biztype=1&topid=${encodeURIComponent(topId)}&cmd=8&pagenum=${page - 1}&pagesize=${limit}`;
     const cRes = await this.httpText(cUrl, { headers: tHeaders, timeoutMs: 10_000 });
     if (cRes.status !== 200 || !cRes.text) return { hot_comment: [], comment: [] };
@@ -966,7 +1076,12 @@ export class MusicEngine {
               timeoutMs: 8_000,
             });
             if (tRes.status !== 200 || !tRes.text) continue;
-            const t = JSON.parse(tRes.text);
+            let t: any;
+            try {
+              t = JSON.parse(tRes.text);
+            } catch {
+              continue;
+            }
             const candidates: string[] = Array.isArray(t?.url)
               ? t.url.filter((u: unknown): u is string => typeof u === 'string' && u.length > 0)
               : typeof t?.url === 'string' && t.url
@@ -1289,15 +1404,23 @@ export class MusicEngine {
     const list = data?.lrclist;
     if (!Array.isArray(list)) return { lyric: '', tlyric: '' };
     const lines: string[] = [];
+    let hasText = false;
     for (const row of list) {
-      const sec = Number(row?.time);
-      if (!Number.isFinite(sec)) continue;
-      const min = Math.floor(sec / 60);
-      const rem = sec - min * 60;
-      const mm = String(min).padStart(2, '0');
-      const ss = rem.toFixed(2).padStart(5, '0');
-      lines.push(`[${mm}:${ss}]${String(row?.lineLyric || '').trim()}`);
+      if (!row || row.time === undefined || row.time === null) continue;
+      const rawTime = String(row.time).trim();
+      if (!rawTime) continue;
+      const sec = Number(rawTime);
+      if (!Number.isFinite(sec) || sec < 0) continue;
+      const totalCs = Math.round(sec * 100);
+      const min = Math.floor(totalCs / 6000);
+      const remCs = totalCs % 6000;
+      const secInt = Math.floor(remCs / 100);
+      const cs = remCs % 100;
+      const text = decodeHtmlEntities(String(row.lineLyric || ''));
+      if (text) hasText = true;
+      lines.push(`[${String(min).padStart(2, '0')}:${String(secInt).padStart(2, '0')}.${String(cs).padStart(2, '0')}]${text}`);
     }
+    if (!hasText) return { lyric: '', tlyric: '' };
     return { lyric: lines.join('\n'), tlyric: '' };
   }
 
@@ -1345,26 +1468,32 @@ export class MusicEngine {
     return out;
   }
 
-  async resolveBilibiliAudioUrl(bvid: string): Promise<string> {
+  async resolveBilibiliAudioUrl(bvid: string, bypassCache = false): Promise<string> {
     const clean = (bvid || '').trim();
     if (!BVID_REGEX.test(clean)) return '';
 
     const now = Date.now();
-    const mem = biliUrlMemoryCache.get(clean);
-    if (mem && mem.expiresAt > now && isAllowedBiliHost(mem.url)) {
-      return mem.url;
-    }
-
     const cacheKey = `mkplayer:cache:bili_audio:${clean}`;
-    if (this.storage) {
-      const cached = await this.storage.getJson<{ url: string; expiresAt: number }>(cacheKey);
-      if (cached && cached.expiresAt > now && isAllowedBiliHost(cached.url)) {
-        biliUrlMemoryCache.set(clean, cached);
-        return cached.url;
+    if (bypassCache) {
+      biliUrlMemoryCache.delete(clean);
+      if (this.storage && this.cacheTtlSeconds > 0 && this.storage.deleteKey) {
+        await this.storage.deleteKey(cacheKey).catch(() => {});
+      }
+    } else {
+      const mem = biliUrlMemoryCache.get(clean);
+      if (mem && mem.expiresAt > now && isAllowedBiliHost(mem.url)) {
+        return mem.url;
+      }
+      if (this.storage && this.cacheTtlSeconds > 0) {
+        const cached = await this.storage.getJson<{ url: string; expiresAt: number }>(cacheKey);
+        if (cached && cached.expiresAt > now && isAllowedBiliHost(cached.url)) {
+          biliUrlMemoryCache.set(clean, cached);
+          return cached.url;
+        }
       }
     }
 
-    const hdr = { Referer: 'https://www.bilibili.com/' };
+    const hdr = this.biliHeaders();
     const plRes = await this.httpText(
       `https://api.bilibili.com/x/player/pagelist?bvid=${encodeURIComponent(clean)}`,
       { headers: hdr, timeoutMs: 10_000 }
@@ -1436,8 +1565,8 @@ export class MusicEngine {
       }
     }
     biliUrlMemoryCache.set(clean, record);
-    if (this.storage) {
-      await this.storage.putJson(cacheKey, record, 600).catch(() => {});
+    if (this.storage && this.cacheTtlSeconds > 0) {
+      await this.storage.putJson(cacheKey, record, Math.min(600, this.cacheTtlSeconds)).catch(() => {});
     }
     return audioUrl;
   }
@@ -1481,13 +1610,6 @@ export class MusicEngine {
     if (!BVID_REGEX.test(clean)) {
       return new Response('Invalid bvid', { status: 400, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
-    const audioUrl = await this.resolveBilibiliAudioUrl(clean);
-    if (!audioUrl || !isAllowedBiliHost(audioUrl)) {
-      return new Response('Audio stream unavailable', {
-        status: 404,
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-      });
-    }
 
     const upstreamHeaders: Record<string, string> = {
       Referer: 'https://www.bilibili.com/',
@@ -1499,69 +1621,83 @@ export class MusicEngine {
       upstreamHeaders['Range'] = range;
     }
 
-    let currentUrl = audioUrl;
     let upstreamResp: Response | null = null;
-    for (let hop = 0; hop <= 3; hop++) {
-      if (!isAllowedBiliHost(currentUrl)) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const audioUrl = await this.resolveBilibiliAudioUrl(clean, attempt > 0);
+      if (!audioUrl || !isAllowedBiliHost(audioUrl)) {
+        return new Response('Audio stream unavailable', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }
+
+      let currentUrl = audioUrl;
+      let attemptResp: Response | null = null;
+      let blocked = false;
+      for (let hop = 0; hop <= 3; hop++) {
+        if (!isAllowedBiliHost(currentUrl)) {
+          blocked = true;
+          break;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+        let resp: Response;
+        try {
+          resp = await this.fetcher(currentUrl, {
+            method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+            headers: upstreamHeaders,
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } catch {
+          clearTimeout(timer);
+          attemptResp = null;
+          break;
+        }
+        clearTimeout(timer);
+
+        if ([301, 302, 303, 307, 308].includes(resp.status)) {
+          const loc = resp.headers.get('location') || '';
+          await resp.body?.cancel().catch(() => {});
+          if (!loc) {
+            attemptResp = null;
+            break;
+          }
+          try {
+            currentUrl = new URL(loc, currentUrl).toString();
+          } catch {
+            attemptResp = null;
+            break;
+          }
+          continue;
+        }
+        attemptResp = resp;
+        break;
+      }
+
+      if (blocked) {
         return new Response('Blocked redirect host', {
           status: 502,
           headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
         });
       }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15_000);
-      let resp: Response;
-      try {
-        resp = await this.fetcher(currentUrl, {
-          method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-          headers: upstreamHeaders,
-          redirect: 'manual',
-          signal: controller.signal,
-        });
-      } catch {
-        clearTimeout(timer);
-        return new Response('Upstream stream timeout', {
-          status: 502,
+      if (!attemptResp || attemptResp.status >= 400) {
+        await attemptResp?.body?.cancel().catch(() => {});
+        if (attempt === 0) {
+          continue; // 缓存链接过期或节点不匹配，失效缓存后重新解析再试 1 次
+        }
+        return new Response(attemptResp ? 'Upstream audio error' : 'Upstream stream failed', {
+          status: attemptResp ? attemptResp.status : 502,
           headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
         });
       }
-      clearTimeout(timer);
-
-      if ([301, 302, 303, 307, 308].includes(resp.status)) {
-        const loc = resp.headers.get('location') || '';
-        // 主动释放 3xx 响应流，避免占用边缘并发连接槽
-        await resp.body?.cancel().catch(() => {});
-        if (!loc) {
-          return new Response('Upstream redirect missing location', {
-            status: 502,
-            headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
-          });
-        }
-        try {
-          currentUrl = new URL(loc, currentUrl).toString();
-        } catch {
-          return new Response('Invalid redirect URL', {
-            status: 502,
-            headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
-          });
-        }
-        continue;
-      }
-      upstreamResp = resp;
+      upstreamResp = attemptResp;
       break;
     }
 
     if (!upstreamResp || (upstreamResp.status >= 300 && upstreamResp.status < 400)) {
       return new Response('Upstream stream failed', {
         status: 502,
-        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
-      });
-    }
-
-    if (upstreamResp.status >= 400) {
-      await upstreamResp.body?.cancel().catch(() => {});
-      return new Response('Upstream audio error', {
-        status: upstreamResp.status,
         headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
       });
     }
@@ -1653,15 +1789,119 @@ export class MusicEngine {
     }
   }
 
-  // ---------- 8. LRCLIB 开源歌词兜底 ----------
+  // ---------- 8. 歌词兜底链路（网易云免费中文歌词 → LRCLIB） ----------
+
+  async lyricFallbackChain(source: string, name: string, artist = ''): Promise<SongLyricResult> {
+    const [cleanName, cleanArtist] = parseTitleAndArtistForLyric(source, name, artist);
+    if (!cleanName) return { lyric: '', tlyric: '' };
+
+    let plainBackup: SongLyricResult = { lyric: '', tlyric: '' };
+
+    // Tier 1: 网易云免费歌词（含 VIP 曲目，中文歌词库最全）
+    const ne = await this.lyricNeteaseFallback(cleanName, cleanArtist);
+    if (hasLrcTimestamps(ne.lyric)) return ne;
+    if (ne.lyric) plainBackup = ne;
+
+    // Tier 2: LRCLIB 开源同步歌词（直接传入已清洗的歌名与歌手，避免二次解析破坏含连字符歌名）
+    const lr = await this.lyricLrclibClean(cleanName, cleanArtist);
+    if (hasLrcTimestamps(lr.lyric)) return lr;
+    if (!plainBackup.lyric && lr.lyric) plainBackup = lr;
+
+    return plainBackup;
+  }
+
+  private async lyricNeteaseFallback(cleanName: string, cleanArtist = ''): Promise<SongLyricResult> {
+    const queries = [
+      `${cleanName} ${cleanArtist}`.trim(),
+      ...(cleanArtist ? [cleanName] : []),
+    ];
+    const normTarget = cleanName.toLowerCase().replace(/[\s\-_()（）【】[\]《》'",，.。!！?？·~～|｜/\\]+/g, '');
+    const normArtist = cleanArtist.toLowerCase().replace(/[\s\-_()（）【】[\]《》'",，.。!！?？·~～|｜/\\]+/g, '');
+    const neHeaders: Record<string, string> = {
+      Referer: 'https://music.163.com/',
+      Cookie: sanitizeHeaderValue(this.neteaseCookie) || DEFAULT_NETEASE_COOKIE,
+      'X-Real-IP': randomChinaIp(),
+    };
+    let plainCandidate: SongLyricResult = { lyric: '', tlyric: '' };
+    const triedIds = new Set<string>();
+
+    for (const q of queries) {
+      const searchUrl = `https://music.163.com/api/search/get/web?type=1&limit=6&offset=0&s=${encodeURIComponent(q)}`;
+      const res = await this.httpText(searchUrl, {
+        headers: neHeaders,
+        timeoutMs: 8_000,
+      });
+      if (res.status !== 200 || !res.text) continue;
+      let songs: any[] = [];
+      try {
+        songs = JSON.parse(res.text)?.result?.songs ?? [];
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(songs) || songs.length === 0) continue;
+
+      const ranked: Array<{ id: string; score: number }> = [];
+      for (const s of songs) {
+        if (!s?.id) continue;
+        const sid = String(s.id);
+        if (triedIds.has(sid)) continue;
+        const sNorm = String(s.name || '')
+          .toLowerCase()
+          .replace(/[\s\-_()（）【】[\]《》'",，.。!！?？·~～|｜/\\]+/g, '');
+        if (normTarget && (!sNorm || (!sNorm.includes(normTarget) && !normTarget.includes(sNorm)))) {
+          continue;
+        }
+        const sArt = Array.isArray(s.artists)
+          ? s.artists.map((a: any) => String(a?.name || '')).join('/')
+          : '';
+        const aNorm = sArt.toLowerCase().replace(/[\s\-_()（）【】[\]《》'",，.。!！?？·~～|｜/\\]+/g, '');
+        let sc = sNorm === normTarget ? 50 : 25;
+        if (normArtist && aNorm && (aNorm === normArtist || aNorm.includes(normArtist) || normArtist.includes(aNorm))) {
+          sc += 30;
+        }
+        ranked.push({ id: sid, score: sc });
+      }
+      ranked.sort((a, b) => b.score - a.score);
+
+      for (const cand of ranked.slice(0, 2)) {
+        triedIds.add(cand.id);
+        const lrcRes = await this.httpText(
+          `https://music.163.com/api/song/lyric?id=${encodeURIComponent(cand.id)}&lv=1&tv=1`,
+          { headers: neHeaders, timeoutMs: 8_000 }
+        );
+        if (lrcRes.status !== 200 || !lrcRes.text) continue;
+        try {
+          const lj = JSON.parse(lrcRes.text);
+          const lrc = cleanLyricText(String(lj?.lrc?.lyric || ''));
+          const tlrc = cleanLyricText(String(lj?.tlyric?.lyric || ''));
+          if (hasLrcTimestamps(lrc) || hasLrcTimestamps(tlrc)) {
+            return { lyric: lrc, tlyric: tlrc };
+          }
+          if (!plainCandidate.lyric && lrc) {
+            plainCandidate = { lyric: lrc, tlyric: tlrc };
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+    return plainCandidate;
+  }
 
   async lyricLrclib(name: string, artist = ''): Promise<SongLyricResult> {
-    const cleanName = cleanTitleForLyric(name);
+    const [cleanName, cleanArtist] = parseTitleAndArtistForLyric('', name, artist);
+    return this.lyricLrclibClean(cleanName, cleanArtist);
+  }
+
+  private async lyricLrclibClean(cleanName: string, cleanArtist = ''): Promise<SongLyricResult> {
     if (!cleanName) return { lyric: '', tlyric: '' };
     const queries = [
-      `${cleanName} ${artist.trim()}`.trim(),
-      ...(artist.trim() ? [cleanName] : []),
+      `${cleanName} ${cleanArtist.trim()}`.trim(),
+      ...(cleanArtist.trim() ? [cleanName] : []),
     ];
+    const normTarget = cleanName.toLowerCase().replace(/[\s\-_()（）【】[\]《》'",，.。!！?？·~～|｜/\\]+/g, '');
+    let plainFallback = '';
+
     for (const q of queries) {
       const res = await this.httpText(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
         headers: { Accept: 'application/json' },
@@ -1675,11 +1915,22 @@ export class MusicEngine {
         continue;
       }
       if (!Array.isArray(arr) || arr.length === 0) continue;
-      const synced = arr.find((x) => x?.syncedLyrics);
-      if (synced) return { lyric: String(synced.syncedLyrics), tlyric: '' };
-      const plain = arr.find((x) => x?.plainLyrics);
-      if (plain) return { lyric: String(plain.plainLyrics), tlyric: '' };
+      for (const item of arr) {
+        if (!item) continue;
+        const trackNorm = String(item.trackName || item.name || '')
+          .toLowerCase()
+          .replace(/[\s\-_()（）【】[\]《》'",，.。!！?？·~～|｜/\\]+/g, '');
+        if (normTarget && (!trackNorm || (!trackNorm.includes(normTarget) && !normTarget.includes(trackNorm)))) {
+          continue;
+        }
+        if (item.syncedLyrics) {
+          return { lyric: cleanLyricText(String(item.syncedLyrics)), tlyric: '' };
+        }
+        if (!plainFallback && item.plainLyrics) {
+          plainFallback = cleanLyricText(String(item.plainLyrics));
+        }
+      }
     }
-    return { lyric: '', tlyric: '' };
+    return { lyric: plainFallback, tlyric: '' };
   }
 }
