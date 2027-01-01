@@ -48,4 +48,11 @@ for (const rel of STATIC_ENTRIES) {
   copied++;
 }
 
+// 若本地已编译最新 Android Debug APK（< 25 MiB），顺带同步为直链下载包（不入 Git）
+const localApk = path.join(repoRoot, 'android/app/build/outputs/apk/debug/app-debug.apk');
+if (fs.existsSync(localApk) && fs.statSync(localApk).size < 25 * 1024 * 1024) {
+  fs.copyFileSync(localApk, path.join(outDir, 'MKOnlineMusicPlayer.apk'));
+  copied++;
+}
+
 console.log(`[cloudflare] synced ${copied} static entries into ${outDir}`);

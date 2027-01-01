@@ -50,6 +50,13 @@ for (const rel of STATIC_ENTRIES) {
   copied++;
 }
 
+// 若本地已编译最新 Android Debug APK（< 25 MB），顺带同步为直链下载包（不入 Git）
+const localApk = path.join(repoRoot, 'android/app/build/outputs/apk/debug/app-debug.apk');
+if (fs.existsSync(localApk) && fs.statSync(localApk).size < 25 * 1000 * 1000) {
+  fs.copyFileSync(localApk, path.join(distDir, 'MKOnlineMusicPlayer.apk'));
+  copied++;
+}
+
 // 2. 打包边缘函数为零外部依赖的单文件 ESM，输出至 ./edge-functions/
 fs.mkdirSync(fnDir, { recursive: true });
 const sharedEsbuildOptions = {
