@@ -39,6 +39,7 @@ import com.mkonline.player.ui.screens.AuthScreen
 import com.mkonline.player.ui.screens.CollectionsScreen
 import com.mkonline.player.ui.screens.CommentsScreen
 import com.mkonline.player.ui.screens.HistoryScreen
+import com.mkonline.player.ui.screens.LocalMusicScreen
 import com.mkonline.player.ui.screens.PlayerScreen
 import com.mkonline.player.ui.screens.QueueScreen
 import com.mkonline.player.ui.screens.RecommendScreen
@@ -106,9 +107,14 @@ fun AppNav(container: AppContainer) {
                 onOpenPlayer = { nav.navigate("player") },
                 onOpenSheet = { id -> nav.navigate("sheet/$id") },
                 onOpenRecommend = { nav.navigate("recommend") },
+                onOpenLocal = { nav.navigate("local") },
                 onOpenComments = { song ->
-                    val title = "${song.name} - ${song.artist}"
-                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    if (song.isLocal) {
+                        pm.toast("本地歌曲暂无在线评论")
+                    } else {
+                        val title = "${song.name} - ${song.artist}"
+                        nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    }
                 },
             )
         }
@@ -118,8 +124,12 @@ fun AppNav(container: AppContainer) {
                 onBack = { nav.popBackStack() },
                 onOpenQueue = { nav.navigate("queue") },
                 onOpenComments = { song ->
-                    val title = "${song.name} - ${song.artist}"
-                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    if (song.isLocal) {
+                        pm.toast("本地歌曲暂无在线评论")
+                    } else {
+                        val title = "${song.name} - ${song.artist}"
+                        nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    }
                 },
             )
         }
@@ -133,8 +143,12 @@ fun AppNav(container: AppContainer) {
                 id = id,
                 onBack = { nav.popBackStack() },
                 onOpenComments = { song ->
-                    val title = "${song.name} - ${song.artist}"
-                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    if (song.isLocal) {
+                        pm.toast("本地歌曲暂无在线评论")
+                    } else {
+                        val title = "${song.name} - ${song.artist}"
+                        nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    }
                 },
             )
         }
@@ -157,13 +171,23 @@ fun AppNav(container: AppContainer) {
                 onBack = { nav.popBackStack() },
             )
         }
+        composable("local") {
+            LocalMusicScreen(
+                container = container,
+                onBack = { nav.popBackStack() },
+            )
+        }
         composable("recommend") {
             RecommendScreen(
                 container = container,
                 onBack = { nav.popBackStack() },
                 onOpenComments = { song ->
-                    val title = "${song.name} - ${song.artist}"
-                    nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    if (song.isLocal) {
+                        pm.toast("本地歌曲暂无在线评论")
+                    } else {
+                        val title = "${song.name} - ${song.artist}"
+                        nav.navigate("comments/${Uri.encode(song.source)}/${Uri.encode(song.id)}?name=${Uri.encode(title)}")
+                    }
                 },
             )
         }
@@ -176,6 +200,7 @@ private fun HomeScreen(
     onOpenPlayer: () -> Unit,
     onOpenSheet: (String) -> Unit,
     onOpenRecommend: () -> Unit,
+    onOpenLocal: () -> Unit,
     onOpenComments: (Song) -> Unit,
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -205,6 +230,7 @@ private fun HomeScreen(
                     container = container,
                     onOpenSheet = onOpenSheet,
                     onOpenRecommend = onOpenRecommend,
+                    onOpenLocal = onOpenLocal,
                 )
                 2 -> CollectionsScreen(container = container, onOpenComments = onOpenComments)
                 3 -> HistoryScreen(container = container, onOpenComments = onOpenComments)

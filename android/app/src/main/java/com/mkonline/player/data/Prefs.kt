@@ -62,6 +62,9 @@ class Prefs(context: Context) {
     private val _history = MutableStateFlow<List<Song>>(loadHistory())
     val history: StateFlow<List<Song>> = _history
 
+    private val _localSongs = MutableStateFlow<List<Song>>(loadLocalSongs())
+    val localSongs: StateFlow<List<Song>> = _localSongs
+
     private fun load(): Settings = Settings(
         appMode = AppMode.fromInt(sp.getInt("appMode", 0)),
         serverUrl = sp.getString("serverUrl", "") ?: "",
@@ -363,5 +366,77 @@ class Prefs(context: Context) {
             addLocalRemovedUnlocked(archived)
         }
         true to "已原位替换为新音源"
+    }
+
+    // ---------- 本地音乐库（纯本机存储，不与远端服务端同步） ----------
+
+    private fun readLocalSongsUnlocked(): MutableList<Song> {
+        val raw = sp.getString("localSongs", null) ?: return mutableListOf()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<Song>(arr.length())
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { list.add(Song.fromJson(it)) }
+            }
+            list
+        }.getOrElse { mutableListOf() }
+    }
+
+    private fun writeLocalSongsUnlocked(list: List<Song>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("localSongs", arr.toString()).apply()
+        _localSongs.value = list.toList()
+    }
+
+    fun loadLocalSongs(): List<Song> = synchronized(localLock) {
+        readLocalSongsUnlocked()
+    }
+
+    /** 合并导入本地歌曲（按 url 或 key 去重，新导入的置顶），返回 Pair(新增数, 跳过重复数)。 */
+    fun mergeLocalSongs(songs: List<Song>): Pair<Int, Int> = synchronized(localLock) {
+        if (songs.isEmpty()) return@synchronized 0 to 0
+        val current = readLocalSongsUnlocked()
+        val existingKeys = current.mapTo(HashSet()) { it.key }
+        val existingUrls = current.mapNotNullTo(HashSet()) { it.url.takeIf { u -> u.isNotEmpty() } }
+        val toPrepend = ArrayList<Song>()
+        var skipped = 0
+        for (s in songs) {
+            val dupByKey = s.key in existingKeys
+            val dupByUrl = s.url.isNotEmpty() && s.url in existingUrls
+            if (dupByKey || dupByUrl) {
+                skipped++
+            } else {
+                existingKeys.add(s.key)
+                if (s.url.isNotEmpty()) existingUrls.add(s.url)
+                toPrepend.add(s)
+            }
+        }
+        if (toPrepend.isNotEmpty()) {
+            current.addAll(0, toPrepend)
+            writeLocalSongsUnlocked(current)
+        }
+        toPrepend.size to skipped
+    }
+
+    fun updateLocalSongPic(songId: String, picUri: String) = synchronized(localLock) {
+        if (picUri.isEmpty()) return@synchronized
+        val current = readLocalSongsUnlocked()
+        val idx = current.indexOfFirst { it.source == "local" && it.id == songId }
+        if (idx >= 0 && current[idx].pic != picUri) {
+            current[idx] = current[idx].copy(pic = picUri)
+            writeLocalSongsUnlocked(current)
+        }
+    }
+
+    fun removeLocalSong(song: Song): Boolean = synchronized(localLock) {
+        val current = readLocalSongsUnlocked()
+        val removed = current.removeAll { it.key == song.key }
+        if (removed) writeLocalSongsUnlocked(current)
+        removed
+    }
+
+    fun clearLocalSongs() = synchronized(localLock) {
+        writeLocalSongsUnlocked(emptyList())
     }
 }

@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
@@ -83,7 +84,9 @@ fun SheetsScreen(
     container: AppContainer,
     onOpenSheet: (String) -> Unit,
     onOpenRecommend: () -> Unit,
+    onOpenLocal: () -> Unit,
 ) {
+    val localSongs by container.prefs.localSongs.collectAsState()
     Scaffold(
         topBar = { TopAppBar(title = { Text("歌单") }) },
     ) { padding ->
@@ -100,10 +103,63 @@ fun SheetsScreen(
             item {
                 RecommendCard(onClick = onOpenRecommend)
             }
+            // 本地音乐入口卡片（纯本机音频与本地 .lrc 歌词）
+            item {
+                LocalMusicCard(count = localSongs.size, onClick = onOpenLocal)
+            }
             gridItems(SheetIds.all) { meta ->
                 SheetCard(api = container.api, meta = meta, onClick = { onOpenSheet(meta.id) })
             }
         }
+    }
+}
+
+@Composable
+private fun LocalMusicCard(count: Int, onClick: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(4.dp),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.secondaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(36.dp),
+                )
+                Text(
+                    "本地音乐",
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    if (count > 0) "$count 首本机歌曲" else "导入 / 扫描音频",
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        Text(
+            "本地音乐",
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(top = 4.dp),
+        )
     }
 }
 

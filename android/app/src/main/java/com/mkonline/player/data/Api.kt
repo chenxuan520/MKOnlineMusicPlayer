@@ -43,7 +43,10 @@ data class ResolvedStream(
  *  - collections-> {success,message?,collections?,collected?,removed?}
  *  - download   -> {code:1|0,url,msg}
  */
-class Api(private val prefs: Prefs) {
+class Api(
+    private val prefs: Prefs,
+    private val localMusic: LocalMusicRepo? = null,
+) {
 
     companion object {
         /** 客户端内置默认音源（直连/离线模式固定使用，服务端模式拉取失败时作兜底）。 */
@@ -594,6 +597,9 @@ class Api(private val prefs: Prefs) {
      * Range GET 验证可达（跟随重定向），避免“API 返回了链接但实际 403/404”的误报。
      */
     suspend fun probePlayable(song: Song): Boolean = withContext(Dispatchers.IO) {
+        if (song.isLocal) {
+            return@withContext localMusic?.isUriAccessible(song.url) ?: song.url.isNotEmpty()
+        }
         val url = songUrlBlocking(song.source, song.urlId.ifEmpty { song.id })
         if (url.isEmpty()) return@withContext false
         probeUrlBlocking(url, streamHeadersFor(song.source, url))
@@ -603,6 +609,11 @@ class Api(private val prefs: Prefs) {
 
     suspend fun picUrl(song: Song): String {
         if (song.pic.isNotEmpty()) return song.pic
+        if (song.isLocal) {
+            return withContext(Dispatchers.IO) {
+                localMusic?.extractAndCacheCoverBlocking(song).orEmpty()
+            }
+        }
         val picId = song.picId
         if (picId.isEmpty()) return ""
         return withContext(Dispatchers.IO) {
@@ -623,9 +634,21 @@ class Api(private val prefs: Prefs) {
     /** @return lyric 原文与翻译；两者皆空返回 null。 */
     suspend fun lyric(song: Song, forceRefresh: Boolean = false): Pair<String, String>? {
         val id = song.lyricId.ifEmpty { song.id }
-        if (id.isEmpty() && song.name.isBlank()) return null
+        if (id.isEmpty() && song.name.isBlank() && !song.isLocal) return null
         return withContext(Dispatchers.IO) {
             runCatching {
+                // 优先读取用户为该歌曲导入（或同目录同名）的本地 .lrc 歌词
+                val localLrc = localMusic?.loadLocalLyricBlocking(song)
+                if (!localLrc.isNullOrBlank()) {
+                    return@runCatching DirectMeting.cleanLyricText(localLrc) to ""
+                }
+
+                // 本地歌曲不依赖远端自建服，直接走客户端三级歌词兜底链（网易云免费歌词 → LRCLIB）
+                if (song.isLocal) {
+                    val cleanArtist = if (song.artist == "本地音乐") "" else song.artist
+                    return@runCatching direct.lyricFallbackChain("local", song.name, cleanArtist)
+                }
+
                 if (isDirect) {
                     var plainCandidate: Pair<String, String>? = null
                     val primary = if (id.isNotEmpty()) {
@@ -816,14 +839,21 @@ class Api(private val prefs: Prefs) {
     }
 
     suspend fun collectionAdd(song: Song): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        if (isDirect) prefs.addLocalCollection(song)
-        else serverWriteMutex.withLock { serverCollectionActionBlocking("add", song) }
+        if (isDirect) {
+            prefs.addLocalCollection(song)
+        } else if (song.isLocal) {
+            false to "本地歌曲仅保存在本机「本地音乐」中，不同步到服务端"
+        } else {
+            serverWriteMutex.withLock { serverCollectionActionBlocking("add", song) }
+        }
     }
 
     suspend fun collectionRemove(song: Song, reason: String = ""): Pair<Boolean, String> =
         withContext(Dispatchers.IO) {
             if (isDirect) {
                 prefs.removeLocalCollection(song, recordFailed = (reason == "failed"))
+            } else if (song.isLocal) {
+                false to "本地歌曲未同步到服务端"
             } else {
                 serverWriteMutex.withLock { serverCollectionActionBlocking("remove", song, reason) }
             }
@@ -831,6 +861,7 @@ class Api(private val prefs: Prefs) {
 
     suspend fun collectionCheck(song: Song): Boolean = withContext(Dispatchers.IO) {
         if (isDirect) return@withContext prefs.checkLocalCollection(song)
+        if (song.isLocal) return@withContext false
         runCatching {
             jsonObject(
                 postBlocking(
@@ -861,6 +892,7 @@ class Api(private val prefs: Prefs) {
 
     suspend fun removedRestore(song: Song): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (isDirect) return@withContext prefs.restoreLocalRemoved(song)
+        if (song.isLocal) return@withContext false to "本地歌曲不同步到服务端"
         serverWriteMutex.withLock {
             val o = jsonObject(
                 postBlocking(
@@ -878,6 +910,7 @@ class Api(private val prefs: Prefs) {
 
     suspend fun removedRemove(song: Song): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (isDirect) return@withContext prefs.removeLocalRemoved(song)
+        if (song.isLocal) return@withContext false to "本地歌曲不同步到服务端"
         serverWriteMutex.withLock {
             val o = jsonObject(
                 postBlocking(
@@ -912,6 +945,9 @@ class Api(private val prefs: Prefs) {
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (isDirect) {
             return@withContext prefs.replaceLocalCollection(oldSong, newSong, fromRemoved)
+        }
+        if (oldSong.isLocal || newSong.isLocal) {
+            return@withContext false to "本地歌曲不同步到服务端"
         }
         serverWriteMutex.withLock {
             val o = jsonObject(
@@ -958,7 +994,8 @@ class Api(private val prefs: Prefs) {
     suspend fun exportCollectionsToServer(): Triple<Int, Int, Int> = withContext(Dispatchers.IO) {
         ensureServerAuthed()
         serverWriteMutex.withLock {
-            val localSongs = prefs.loadLocalCollections()
+            // 本地歌曲（content:// / file://）仅保留在本机，绝不导出到远端服务端
+            val localSongs = prefs.loadLocalCollections().filterNot { it.isLocal }
             if (localSongs.isEmpty()) return@withLock Triple(0, 0, 0)
             val existingKeys = serverCollectionsListBlocking().mapTo(HashSet()) { it.key }
             val toExport = localSongs.filter { it.key !in existingKeys }

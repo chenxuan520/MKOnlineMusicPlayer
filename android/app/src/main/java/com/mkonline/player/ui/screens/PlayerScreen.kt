@@ -1,5 +1,7 @@
 package com.mkonline.player.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.filled.Comment
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueueMusic
@@ -29,6 +32,7 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
@@ -63,6 +67,7 @@ import com.mkonline.player.data.Song
 import com.mkonline.player.playback.LyricState
 import com.mkonline.player.ui.components.CoverImage
 import com.mkonline.player.util.Downloads
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -78,6 +83,7 @@ fun PlayerScreen(
 ) {
     val pm = container.playerManager
     val api = container.api
+    val localRepo = container.localMusic
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val song by pm.currentSong.collectAsState()
@@ -86,6 +92,35 @@ fun PlayerScreen(
     val mode by pm.playMode.collectAsState()
     val favorite by pm.currentFavorite.collectAsState()
     val lyricState by pm.lyricState.collectAsState()
+
+    var lyricImportTarget by remember { mutableStateOf<Song?>(null) }
+    var lyricManageTarget by remember { mutableStateOf<Song?>(null) }
+
+    val pickLocalLyric = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val target = lyricImportTarget
+        lyricImportTarget = null
+        if (uri == null || target == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val (ok, msg) = localRepo.importLocalLyric(target, uri)
+                pm.toast(msg)
+                if (ok && pm.currentSong.value?.key == target.key) {
+                    pm.reloadLyric()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pm.toast(e.message ?: "导入歌词失败")
+            }
+        }
+    }
+
+    fun launchImportLyric(target: Song) {
+        lyricImportTarget = target
+        pickLocalLyric.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+    }
 
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
@@ -114,7 +149,18 @@ fun PlayerScreen(
                 actions = {
                     val s = song
                     if (s != null) {
-                        IconButton(onClick = { onOpenComments(s) }) {
+                        IconButton(onClick = {
+                            if (localRepo.hasLocalLyric(s)) {
+                                lyricManageTarget = s
+                            } else {
+                                launchImportLyric(s)
+                            }
+                        }) {
+                            Icon(Icons.Default.Lyrics, contentDescription = "本地歌词")
+                        }
+                        IconButton(onClick = {
+                            if (s.isLocal) pm.toast("本地歌曲暂无在线评论") else onOpenComments(s)
+                        }) {
                             Icon(Icons.Default.Comment, contentDescription = "评论")
                         }
                         IconButton(onClick = {
@@ -166,6 +212,7 @@ fun PlayerScreen(
                 lyricState = lyricState,
                 positionMs = position,
                 onRetry = { pm.reloadLyric() },
+                onImportLocalLyric = { launchImportLyric(s) },
                 modifier = Modifier.weight(1f),
             )
 
@@ -253,7 +300,9 @@ fun PlayerScreen(
                 TextButtonWithIcon(
                     icon = Icons.Default.Comment,
                     label = "评论",
-                    onClick = { onOpenComments(s) },
+                    onClick = {
+                        if (s.isLocal) pm.toast("本地歌曲暂无在线评论") else onOpenComments(s)
+                    },
                 )
                 TextButtonWithIcon(
                     icon = Icons.Default.Download,
@@ -266,6 +315,34 @@ fun PlayerScreen(
             Spacer(Modifier.height(8.dp))
         }
     }
+
+    lyricManageTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { lyricManageTarget = null },
+            title = { Text("本地歌词", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        lyricManageTarget = null
+                        launchImportLyric(target)
+                    }) { Text("替换本地歌词 (.lrc)") }
+                    TextButton(onClick = {
+                        lyricManageTarget = null
+                        scope.launch {
+                            localRepo.deleteLocalLyric(target)
+                            pm.toast("已清除本地歌词，恢复默认歌词")
+                            if (pm.currentSong.value?.key == target.key) {
+                                pm.reloadLyric()
+                            }
+                        }
+                    }) { Text("清除本地歌词（恢复默认）", color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { lyricManageTarget = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -273,6 +350,7 @@ private fun LyricArea(
     lyricState: LyricState,
     positionMs: Long,
     onRetry: () -> Unit,
+    onImportLocalLyric: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     when (lyricState) {
@@ -289,8 +367,13 @@ private fun LyricArea(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("暂无歌词", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
-                TextButton(onClick = onRetry) {
-                    Text(if (lyricState == LyricState.Idle) "加载歌词" else "重试获取歌词")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onRetry) {
+                        Text(if (lyricState == LyricState.Idle) "加载歌词" else "重试获取")
+                    }
+                    TextButton(onClick = onImportLocalLyric) {
+                        Text("导入本地歌词")
+                    }
                 }
             }
         }

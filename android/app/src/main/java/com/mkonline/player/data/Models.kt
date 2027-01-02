@@ -19,6 +19,9 @@ data class Song(
     /** 全局唯一键，用于历史/收藏去重。 */
     val key: String get() = "$source:$id"
 
+    /** 是否为本机音频文件（不参与远端服务端同步）。 */
+    val isLocal: Boolean get() = source == "local"
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("name", name); put("artist", artist); put("album", album)
         put("source", source); put("url_id", urlId); put("pic_id", picId)

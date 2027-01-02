@@ -50,6 +50,7 @@ object SongMatcher {
         "kuwo" -> "酷我"
         "audius" -> "Audius"
         "gd_netease" -> "网易云·GD"
+        "local" -> "本地"
         else -> source
     }
 

@@ -40,6 +40,7 @@ object Downloads {
 
     /** @return 用于 Toast 的提示文案。 */
     suspend fun start(context: Context, api: Api, song: Song): String {
+        if (song.isLocal) return "该歌曲已是本地文件，无需下载"
         val stream = api.resolvePlayableStream(song)
             ?: return "无法获取播放地址，下载失败"
         val remote = try {

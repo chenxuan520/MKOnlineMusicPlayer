@@ -172,15 +172,19 @@ class PlayerManager(
 
     companion object {
         fun buildMediaItem(song: Song): MediaItem {
-            val uri = Uri.Builder()
-                .scheme("mk")
-                .authority(song.source)
-                .appendPath(song.urlId.ifEmpty { song.id })
-                .apply {
-                    if (song.name.isNotEmpty()) appendQueryParameter("name", song.name)
-                    if (song.artist.isNotEmpty()) appendQueryParameter("artist", song.artist)
-                }
-                .build()
+            val uri = if (song.isLocal && song.url.isNotEmpty()) {
+                Uri.parse(song.url)
+            } else {
+                Uri.Builder()
+                    .scheme("mk")
+                    .authority(song.source)
+                    .appendPath(song.urlId.ifEmpty { song.id })
+                    .apply {
+                        if (song.name.isNotEmpty()) appendQueryParameter("name", song.name)
+                        if (song.artist.isNotEmpty()) appendQueryParameter("artist", song.artist)
+                    }
+                    .build()
+            }
             return MediaItem.Builder()
                 .setMediaId(song.key)
                 .setUri(uri)

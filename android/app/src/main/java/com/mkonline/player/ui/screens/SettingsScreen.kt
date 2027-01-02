@@ -30,6 +30,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.mkonline.player.AppContainer
@@ -37,6 +38,7 @@ import com.mkonline.player.data.AppMode
 import com.mkonline.player.data.DirectMeting
 import com.mkonline.player.data.Settings
 import com.mkonline.player.data.ThemeMode
+import com.mkonline.player.widget.PlayerWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -44,6 +46,7 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(container: AppContainer) {
     val settings by container.prefs.settings.collectAsState()
     val pm = container.playerManager
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var neteaseCookie by remember(settings.neteaseCookie) {
@@ -272,6 +275,22 @@ fun SettingsScreen(container: AppContainer) {
         ThemeModeRow(settings = settings, onUpdate = { mode ->
             container.prefs.update { it.copy(themeMode = mode) }
         })
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+        // 桌面小组件
+        SectionTitle("桌面小组件")
+        Text(
+            "4×1 播放控制小组件：支持直接切歌、播放/暂停与专辑封面展示。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedButton(
+            onClick = {
+                pm.toast(PlayerWidgetProvider.requestPin(context))
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("一键添加桌面小组件") }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
 

@@ -7,6 +7,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.widget.RemoteViews
@@ -83,6 +85,25 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             renderAll(appContext)
         }
 
+        /** 一键向系统桌面申请固定 4x1 播放控制小组件（Android 8.0+ 支持，不支持的桌面给出手动指引）。 */
+        fun requestPin(context: Context): String {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                return "当前系统不支持一键添加，请长按桌面空白处 → 小组件 → 找到「网抑云」添加"
+            }
+            val mgr = AppWidgetManager.getInstance(context)
+                ?: return "系统小组件服务不可用"
+            if (!mgr.isRequestPinAppWidgetSupported) {
+                return "当前桌面不支持一键添加，请长按桌面空白处 → 小组件 → 找到「网抑云」添加"
+            }
+            val provider = ComponentName(context, PlayerWidgetProvider::class.java)
+            val ok = runCatching { mgr.requestPinAppWidget(provider, null, null) }.getOrDefault(false)
+            return if (ok) {
+                "已发起添加桌面小组件，请在系统弹窗中确认"
+            } else {
+                "桌面未接受一键添加，请长按桌面空白处 → 小组件 → 找到「网抑云」手动添加"
+            }
+        }
+
         /** 仅把挂件状态更新为暂停，保留上次曲目标题与封面。 */
         fun setPlayingStopped(context: Context) {
             val appContext = context.applicationContext
@@ -120,7 +141,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                 ids.forEach { id ->
                     mgr.updateAppWidget(id, buildView(appContext, id, title, artist, playing, posMs, durMs, null))
                 }
-                val loadedBmp = runCatching { loadBitmap(art) }.getOrNull()?.also { putCachedBitmap(art, it) }
+                val loadedBmp = runCatching { loadBitmap(appContext, art) }.getOrNull()?.also { putCachedBitmap(art, it) }
                 if (loadedBmp != null && renderSeq.get() == seq) {
                     ids.forEach { id ->
                         mgr.updateAppWidget(id, buildView(appContext, id, title, artist, playing, posMs, durMs, loadedBmp))
@@ -170,34 +191,46 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             return views
         }
 
-        private fun loadBitmap(url: String): android.graphics.Bitmap? {
-            val conn = URL(url).openConnection() as HttpURLConnection
+        private fun decodeDownsampled(bytes: ByteArray): android.graphics.Bitmap? {
+            if (bytes.isEmpty()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            if (maxDim > MAX_ART_PX) {
+                while (maxDim / (sample * 2) >= MAX_ART_PX) sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }
+
+        private fun readBounded(input: java.io.InputStream): ByteArray? {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > MAX_ART_BYTES) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+
+        private fun loadBitmap(context: Context, art: String): android.graphics.Bitmap? {
+            if (art.startsWith("file://", ignoreCase = true) || art.startsWith("content://", ignoreCase = true)) {
+                val uri = Uri.parse(art)
+                val bytes = context.contentResolver.openInputStream(uri)?.use(::readBounded) ?: return null
+                return decodeDownsampled(bytes)
+            }
+            val conn = URL(art).openConnection() as HttpURLConnection
             conn.connectTimeout = 8000
             conn.readTimeout = 8000
             conn.instanceFollowRedirects = true
             return try {
-                val bytes = conn.inputStream.use { input ->
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > MAX_ART_BYTES) return null
-                        out.write(buf, 0, n)
-                    }
-                    out.toByteArray()
-                }
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                var sample = 1
-                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-                if (maxDim > MAX_ART_PX) {
-                    while (maxDim / (sample * 2) >= MAX_ART_PX) sample *= 2
-                }
-                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                val bytes = conn.inputStream.use(::readBounded) ?: return null
+                decodeDownsampled(bytes)
             } finally {
                 conn.disconnect()
             }

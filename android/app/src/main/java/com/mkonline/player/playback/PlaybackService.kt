@@ -11,6 +11,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -46,7 +47,10 @@ class PlaybackService : MediaSessionService() {
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(15_000)
 
-        val resolving = ResolvingDataSource.Factory(http) { dataSpec: DataSpec ->
+        // 外层包裹 DefaultDataSource.Factory，同时支持本地 content:// / file:// 与在线 HTTP(S) 流
+        val upstream = DefaultDataSource.Factory(this, http)
+
+        val resolving = ResolvingDataSource.Factory(upstream) { dataSpec: DataSpec ->
             val uri = dataSpec.uri
             if (uri.scheme != "mk") {
                 dataSpec

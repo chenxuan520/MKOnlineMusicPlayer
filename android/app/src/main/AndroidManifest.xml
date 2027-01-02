@@ -7,6 +7,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
@@ -45,16 +49,13 @@
             </intent-filter>
         </service>
 
-        <!-- 桌面部件：4x1 播放控制条 -->
+        <!-- 桌面部件：4x1 播放控制条（AppWidgetProvider 必须 exported=true；按钮动作由显式 Intent 派发，不暴露到 intent-filter） -->
         <receiver
             android:name=".widget.PlayerWidgetProvider"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/widget_description">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.mkonline.player.widget.PLAY_PAUSE" />
-                <action android:name="com.mkonline.player.widget.PREV" />
-                <action android:name="com.mkonline.player.widget.NEXT" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
