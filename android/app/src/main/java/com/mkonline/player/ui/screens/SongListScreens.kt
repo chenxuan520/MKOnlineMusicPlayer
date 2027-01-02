@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -230,6 +231,7 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -276,14 +278,20 @@ fun CollectionsScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            // 搜索框：过滤收藏列表
+            // 搜索框：过滤收藏列表（单行占位文案，防超长自动换行拉高输入框）
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = { Text("搜索收藏（歌名/歌手/专辑，支持模糊匹配）") },
+                placeholder = {
+                    Text(
+                        "搜索收藏（歌名/歌手/专辑）",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 singleLine = true,
             )
@@ -899,6 +907,7 @@ fun HistoryScreen(container: AppContainer, onOpenComments: (Song) -> Unit) {
     val (actionSong, setActionSong) = rememberSongActions()
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = { Text("播放历史 (${list.size})") },

@@ -286,7 +286,13 @@ fun LocalMusicScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 4.dp),
-                    placeholder = { Text("搜索本地歌曲（歌名/歌手/专辑）") },
+                    placeholder = {
+                        Text(
+                            "搜索本地歌曲（歌名/歌手/专辑）",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     singleLine = true,
                 )

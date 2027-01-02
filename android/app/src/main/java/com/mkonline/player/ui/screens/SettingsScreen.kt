@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mkonline.player.AppContainer
 import com.mkonline.player.data.AppMode
@@ -72,6 +75,8 @@ fun SettingsScreen(container: AppContainer) {
     Column(
         Modifier
             .fillMaxWidth()
+            .statusBarsPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -133,8 +138,8 @@ fun SettingsScreen(container: AppContainer) {
             OutlinedTextField(
                 value = neteaseCookie,
                 onValueChange = { neteaseCookie = it },
-                label = { Text("网易云 Cookie（可选，直连模式生效）") },
-                placeholder = { Text("留空使用内置默认头，网易云受限时可填入") },
+                label = { Text("网易云 Cookie（直连模式）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = { Text("留空用内置默认头，受限时填入", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -152,8 +157,14 @@ fun SettingsScreen(container: AppContainer) {
             OutlinedTextField(
                 value = gdApiUrl,
                 onValueChange = { gdApiUrl = it },
-                label = { Text("第三方聚合 API（GD 兼容，直连模式生效）") },
-                placeholder = { Text("留空默认 ${DirectMeting.DEFAULT_GD_API_URL}") },
+                label = { Text("第三方聚合 API（GD 兼容）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = {
+                    Text(
+                        "留空默认 ${DirectMeting.DEFAULT_GD_API_URL}",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -356,8 +367,10 @@ fun SettingsScreen(container: AppContainer) {
                     if (settings.appMode == AppMode.DIRECT) {
                         "推荐服务域名（直连模式必填）"
                     } else {
-                        "推荐服务域名（可选，留空用服务器地址）"
-                    }
+                        "推荐服务域名（留空用服务器地址）"
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             },
             singleLine = true,
@@ -366,14 +379,14 @@ fun SettingsScreen(container: AppContainer) {
         OutlinedTextField(
             value = recommendToken,
             onValueChange = { recommendToken = it },
-            label = { Text("推荐服务 Token（必填）") },
+            label = { Text("推荐服务 Token（必填）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = recommendFavCount,
             onValueChange = { recommendFavCount = it.filter { c -> c.isDigit() } },
-            label = { Text("参考收藏数量") },
+            label = { Text("参考收藏数量", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier.fillMaxWidth(),

@@ -4,7 +4,12 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
@@ -207,6 +212,8 @@ private fun HomeScreen(
     val pm = container.playerManager
 
     Scaffold(
+        // 顶部/底部边距由各子页 TopAppBar/statusBarsPadding 与底部 NavigationBar 各自处理，仅保留横屏左右安全区
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
         bottomBar = {
             Column {
                 MiniPlayer(pm = pm, onOpenPlayer = onOpenPlayer)
@@ -223,7 +230,7 @@ private fun HomeScreen(
             }
         },
     ) { padding ->
-        Box(Modifier.padding(padding)) {
+        Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
                 0 -> SearchScreen(container = container, onOpenComments = onOpenComments)
                 1 -> SheetsScreen(
