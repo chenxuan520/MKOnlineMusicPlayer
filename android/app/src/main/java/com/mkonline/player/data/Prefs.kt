@@ -36,6 +36,7 @@ data class Settings(
     val neteaseCookie: String = "",
     val gdApiUrl: String = "",
     val autoFallbackSource: Boolean = true,
+    val skipShortTrial: Boolean = true,
     val filterVip: Boolean = true,
     val filterJunk: Boolean = true,
     val hotCommentsOnly: Boolean = false,
@@ -72,6 +73,7 @@ class Prefs(context: Context) {
         neteaseCookie = sp.getString("neteaseCookie", "") ?: "",
         gdApiUrl = sp.getString("gdApiUrl", "") ?: "",
         autoFallbackSource = sp.getBoolean("autoFallbackSource", true),
+        skipShortTrial = sp.getBoolean("skipShortTrial", true),
         filterVip = sp.getBoolean("filterVip", true),
         filterJunk = sp.getBoolean("filterJunk", true),
         hotCommentsOnly = sp.getBoolean("hotCommentsOnly", false),
@@ -92,6 +94,7 @@ class Prefs(context: Context) {
             .putString("neteaseCookie", s.neteaseCookie)
             .putString("gdApiUrl", s.gdApiUrl)
             .putBoolean("autoFallbackSource", s.autoFallbackSource)
+            .putBoolean("skipShortTrial", s.skipShortTrial)
             .putBoolean("filterVip", s.filterVip)
             .putBoolean("filterJunk", s.filterJunk)
             .putBoolean("hotCommentsOnly", s.hotCommentsOnly)

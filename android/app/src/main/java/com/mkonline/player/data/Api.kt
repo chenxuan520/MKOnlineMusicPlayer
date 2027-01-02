@@ -104,6 +104,11 @@ class Api(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedStream>?) =
             size > 64
     }
+    /** 近期已确认播放失败的主源键（3 分钟内跳过主源，直走跨源兜底），避免死链反复重试。 */
+    private val deadPrimaryUntilMs = object : LinkedHashMap<String, Long>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) =
+            size > 128
+    }
 
     private fun streamCacheKey(source: String, id: String): String {
         val s = settings()
@@ -140,8 +145,34 @@ class Api(
         }
     }
 
+    /** 标记某首曲目的主源刚播放失败（3 分钟内解析时直接跳过主源，尝试跨源兜底）。 */
+    fun markPrimaryDead(source: String, id: String) {
+        val key = "$source:$id"
+        synchronized(streamCacheLock) {
+            deadPrimaryUntilMs[key] = System.currentTimeMillis() + 3L * 60L * 1000L
+        }
+        invalidateResolvedStream(source, id)
+    }
+
+    private fun isPrimaryMarkedDead(source: String, id: String): Boolean {
+        val key = "$source:$id"
+        val now = System.currentTimeMillis()
+        synchronized(streamCacheLock) {
+            val exp = deadPrimaryUntilMs[key] ?: return false
+            if (exp > now) return true
+            deadPrimaryUntilMs.remove(key)
+            return false
+        }
+    }
+
+    fun wasLastStreamFallback(source: String, id: String): Boolean =
+        getCachedResolvedStream(source, id)?.fallbackSong != null
+
     fun clearResolvedStreamCache() {
-        synchronized(streamCacheLock) { resolvedStreamCache.clear() }
+        synchronized(streamCacheLock) {
+            resolvedStreamCache.clear()
+            deadPrimaryUntilMs.clear()
+        }
     }
 
     // ---------- 地址规范化 ----------
@@ -468,29 +499,41 @@ class Api(
     ): ResolvedStream? {
         getCachedResolvedStream(source, id)?.let { return it }
 
-        val rawPrimary = runCatching { rawUrlBlocking(source, id) }.getOrDefault("")
-        var primary = rawPrimary
+        val skipPrimary = isPrimaryMarkedDead(source, id) && settings().autoFallbackSource && name.isNotBlank()
+        var primary = ""
         var isNeteaseOuterFallback = false
-        if (source == "netease") {
-            if (primary.isEmpty()) {
-                primary = "https://music.163.com/song/media/outer/url?id=$id.mp3"
-                isNeteaseOuterFallback = true
-            } else {
-                primary = primary.replace("m7c.music.", "m7.music.").replace("m8c.music.", "m8.music.")
-            }
-        }
+        var outerProbeFailed = false
 
-        if (primary.isNotEmpty() && !isNeteaseOuterFallback) {
-            return ResolvedStream(primary, streamHeadersFor(source, primary), source).also {
-                putCachedResolvedStream(source, id, it)
+        if (!skipPrimary) {
+            val rawPrimary = runCatching { rawUrlBlocking(source, id) }.getOrDefault("")
+            primary = rawPrimary
+            if (source == "netease") {
+                if (primary.isEmpty()) {
+                    primary = "https://music.163.com/song/media/outer/url?id=$id.mp3"
+                    isNeteaseOuterFallback = true
+                } else {
+                    primary = primary.replace("m7c.music.", "m7.music.").replace("m8c.music.", "m8.music.")
+                }
             }
-        }
-        if (isNeteaseOuterFallback) {
-            val hdr = streamHeadersFor(source, primary)
-            if (!settings().autoFallbackSource || name.isBlank() || probeUrlBlocking(primary, hdr)) {
-                return ResolvedStream(primary, hdr, source).also {
+
+            if (primary.isNotEmpty() && !isNeteaseOuterFallback) {
+                return ResolvedStream(primary, streamHeadersFor(source, primary), source).also {
                     putCachedResolvedStream(source, id, it)
                 }
+            }
+            if (isNeteaseOuterFallback) {
+                val hdr = streamHeadersFor(source, primary)
+                if (!settings().autoFallbackSource || name.isBlank()) {
+                    return ResolvedStream(primary, hdr, source).also {
+                        putCachedResolvedStream(source, id, it)
+                    }
+                }
+                if (probeUrlBlocking(primary, hdr)) {
+                    return ResolvedStream(primary, hdr, source).also {
+                        putCachedResolvedStream(source, id, it)
+                    }
+                }
+                outerProbeFailed = true
             }
         }
 
@@ -502,9 +545,9 @@ class Api(
             }
         }
 
-        return if (primary.isNotEmpty()) {
+        // 若主源已探活失败或已标记失效，直接返回 null 让播放器立刻触发自动切下一首，不再白白再请求死链
+        return if (primary.isNotEmpty() && !outerProbeFailed && !skipPrimary) {
             ResolvedStream(primary, streamHeadersFor(source, primary), source).also {
-                // 探活已失败的网易云 outer 外链不再缓存，避免 8 分钟内重复命中已知死链
                 if (!isNeteaseOuterFallback) putCachedResolvedStream(source, id, it)
             }
         } else {
@@ -522,8 +565,11 @@ class Api(
         val query = "$cleanName ${artist.trim()}".trim()
         val normTarget = normalizeMatchKey(cleanName)
         val fallbackSources = listOf("joox", "kuwo", "bilibili").filter { it != failedSource }
+        // 使用单调时钟严格控制跨源兜底总耗时预算（10 秒），避免系统校时跳变或切歌卡住不跳下一首
+        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L)
 
         for (candSource in fallbackSources) {
+            if (System.nanoTime() >= deadlineNs) break
             val candidates = runCatching {
                 searchBlocking(query, candSource, page = 1, count = 5, filterVip = false, fast = true)
             }.getOrDefault(emptyList())
@@ -538,10 +584,11 @@ class Api(
                 }
             }
             for (cand in ordered.take(2)) {
+                if (System.nanoTime() >= deadlineNs) break
                 val candUrl = runCatching {
                     rawUrlBlocking(candSource, cand.urlId.ifEmpty { cand.id }, fast = true)
                 }.getOrDefault("")
-                if (candUrl.isEmpty()) continue
+                if (candUrl.isEmpty() || System.nanoTime() >= deadlineNs) continue
                 val headers = streamHeadersFor(candSource, candUrl)
                 if (probeUrlBlocking(candUrl, headers)) {
                     return ResolvedStream(candUrl, headers, candSource, fallbackSong = cand)

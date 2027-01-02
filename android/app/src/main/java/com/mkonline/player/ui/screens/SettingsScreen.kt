@@ -302,6 +302,11 @@ fun SettingsScreen(container: AppContainer) {
             onCheckedChange = { v -> container.prefs.update { it.copy(autoFallbackSource = v) } },
         )
         SwitchRow(
+            label = "自动跳过 VIP 试听短曲（<90秒）",
+            checked = settings.skipShortTrial,
+            onCheckedChange = { v -> container.prefs.update { it.copy(skipShortTrial = v) } },
+        )
+        SwitchRow(
             label = "VIP 过滤（搜索与推荐）",
             checked = settings.filterVip,
             onCheckedChange = { v -> container.prefs.update { it.copy(filterVip = v) } },

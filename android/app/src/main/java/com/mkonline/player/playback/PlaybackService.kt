@@ -2,6 +2,8 @@ package com.mkonline.player.playback
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -24,22 +26,35 @@ import com.mkonline.player.widget.PlayerWidgetProvider
 import java.io.IOException
 
 /**
- * 后台播放服务：接管通知栏/锁屏媒体控制。
+ * 后台播放服务：接管通知栏/锁屏媒体控制，并直接承担失效自动换源与自动跳下一首。
  *
- * 歌曲播放地址有时效性，MediaItem 使用 `mk://source/id` 占位 scheme，
- * 播放时由 [ResolvingDataSource] 同步调用 api.php（types=url）解析成真实地址，
- * 对齐 Web 端 ajaxUrl 的“播放时再临时抓取”策略。
+ * 歌曲播放地址有时效性，在线 MediaItem 使用 `mk://source/id` 占位 scheme，
+ * 播放时由 [ResolvingDataSource] 同步解析成真实地址；本地音频直传 content:// / file://。
+ * 将自动跳过放在服务层 ExoPlayer 监听器中，确保息屏、后台、桌面小组件控制时遇到失效歌曲也能稳定自动切下一首。
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
+    companion object {
+        private const val BUFFERING_STALL_TIMEOUT_MS = 25_000L
+    }
+
+    /** 标记解析阶段已穷尽主源与跨源兜底，避免 onPlayerError 重复再跑一次换源。 */
+    private class StreamUnresolvableException(message: String) : IOException(message)
+
     private var mediaSession: MediaSession? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val skipPolicy = PlaybackSkipPolicy()
+    private var pendingAutoSkipIndex: Int = C.INDEX_UNSET
+    private var retriedFallbackMediaId: String? = null
+    private var bufferingWatchdog: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
         val container = (application as MkApp).container
         val api = container.api
         val prefs = container.prefs
+        val toasts = container.playbackToasts
 
         val http = DefaultHttpDataSource.Factory()
             .setUserAgent(com.mkonline.player.data.DirectMeting.DESKTOP_UA)
@@ -60,7 +75,7 @@ class PlaybackService : MediaSessionService() {
                 val name = uri.getQueryParameter("name").orEmpty()
                 val artist = uri.getQueryParameter("artist").orEmpty()
                 val stream = api.resolvePlayableStreamBlocking(source, id, name, artist)
-                    ?: throw IOException("无法获取播放地址: $source/$id")
+                    ?: throw StreamUnresolvableException("无法获取播放地址: $source/$id")
                 dataSpec.buildUpon()
                     .setUri(Uri.parse(stream.url))
                     .setHttpRequestHeaders(stream.headers)
@@ -102,18 +117,212 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
-        // 切歌/播放态/元数据变化时推送状态到桌面部件；播放报错时清理该曲目过期流缓存
+        fun cancelWatchdog() {
+            bufferingWatchdog?.let(mainHandler::removeCallbacks)
+            bufferingWatchdog = null
+        }
+
+        fun currentTrackTitle(): String =
+            player.currentMediaItem?.mediaMetadata?.title?.toString()?.takeIf { it.isNotBlank() } ?: "当前歌曲"
+
+        fun jumpToNext(toastMsg: String) {
+            val count = player.mediaItemCount
+            if (count <= 1) return
+            val curIdx = player.currentMediaItemIndex
+            val timeline = player.currentTimeline
+            val timelineNext = if (player.shuffleModeEnabled && curIdx in 0 until timeline.windowCount) {
+                timeline.getNextWindowIndex(curIdx, Player.REPEAT_MODE_ALL, true)
+            } else {
+                C.INDEX_UNSET
+            }
+            val nextIdx = skipPolicy.computeNextIndex(curIdx, count, timelineNext)
+            if (nextIdx < 0) return
+            toasts.tryEmit(toastMsg)
+            pendingAutoSkipIndex = nextIdx
+            retriedFallbackMediaId = null
+            player.seekTo(nextIdx, 0L)
+            player.prepare()
+            player.play()
+        }
+
+        fun handleFailureSkip(reason: String) {
+            cancelWatchdog()
+            val title = currentTrackTitle()
+            if (skipPolicy.shouldAutoSkipOnError(player.mediaItemCount)) {
+                jumpToNext("《$title》无法播放，已自动切换下一首")
+            } else {
+                val triedCount = skipPolicy.totalSkips
+                val msg = if (player.mediaItemCount <= 1) {
+                    "播放失败：$reason"
+                } else {
+                    "连续 $triedCount 首无法播放，已暂停"
+                }
+                skipPolicy.resetAll()
+                retriedFallbackMediaId = null
+                toasts.tryEmit(msg)
+                // 彻底 stop 释放可能卡死的加载器与 HTTP 连接
+                player.playWhenReady = false
+                player.stop()
+            }
+        }
+
+        fun scheduleBufferingWatchdog() {
+            cancelWatchdog()
+            val watchMediaId = player.currentMediaItem?.mediaId ?: return
+            val watchPos = player.currentPosition
+            val task = Runnable {
+                bufferingWatchdog = null
+                if (player.playbackState == Player.STATE_BUFFERING &&
+                    player.playWhenReady &&
+                    player.currentMediaItem?.mediaId == watchMediaId &&
+                    player.currentPosition == watchPos
+                ) {
+                    val uri = player.currentMediaItem?.localConfiguration?.uri
+                    if (uri?.scheme == "mk") {
+                        val source = uri.host ?: "netease"
+                        val id = uri.pathSegments.firstOrNull() ?: uri.path.orEmpty().removePrefix("/")
+                        api.invalidateResolvedStream(source, id)
+                    }
+                    handleFailureSkip("加载超时")
+                }
+            }
+            bufferingWatchdog = task
+            mainHandler.postDelayed(task, BUFFERING_STALL_TIMEOUT_MS)
+        }
+
+        // 服务层全生命周期监听：桌面小组件刷新 + 失效主源一次换源重试 + 后台/息屏自动跳下一首 + 试听短曲跳过 + 缓冲超时看门狗
         player.addListener(object : Player.Listener {
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = pushToWidget(player)
-            override fun onIsPlayingChanged(isPlaying: Boolean) = pushToWidget(player)
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                cancelWatchdog()
+                pushToWidget(player)
+                if (pendingAutoSkipIndex != C.INDEX_UNSET && player.currentMediaItemIndex == pendingAutoSkipIndex) {
+                    pendingAutoSkipIndex = C.INDEX_UNSET
+                } else {
+                    pendingAutoSkipIndex = C.INDEX_UNSET
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                    ) {
+                        skipPolicy.resetAll()
+                        retriedFallbackMediaId = null
+                    }
+                }
+                // 连续切歌过程中若播放器持续保持 STATE_BUFFERING + playWhenReady，需为新曲目重新挂起看门狗
+                if (player.playbackState == Player.STATE_BUFFERING && player.playWhenReady) {
+                    scheduleBufferingWatchdog()
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (playWhenReady && player.playbackState == Player.STATE_BUFFERING) {
+                    scheduleBufferingWatchdog()
+                } else if (!playWhenReady) {
+                    cancelWatchdog()
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        if (player.playWhenReady) scheduleBufferingWatchdog() else cancelWatchdog()
+                    }
+                    Player.STATE_READY -> {
+                        cancelWatchdog()
+                        val uri = player.currentMediaItem?.localConfiguration?.uri
+                        val isOnline = uri?.scheme == "mk"
+                        val dur = player.duration
+                        // 仅在用户期望播放（playWhenReady == true）时自动跳过短曲，避免暂停后幽灵续播
+                        if (player.playWhenReady && skipPolicy.shouldAutoSkipShortTrial(
+                                skipEnabled = prefs.settings.value.skipShortTrial,
+                                isOnlineTrack = isOnline,
+                                durationMs = dur,
+                                queueSize = player.mediaItemCount,
+                            )
+                        ) {
+                            val title = currentTrackTitle()
+                            player.pause()
+                            jumpToNext("《$title》为试听短曲，已自动跳过")
+                            return
+                        }
+                        if (player.isPlaying) {
+                            skipPolicy.resetAll()
+                            retriedFallbackMediaId = null
+                        }
+                    }
+                    Player.STATE_IDLE, Player.STATE_ENDED -> cancelWatchdog()
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                pushToWidget(player)
+                if (isPlaying && player.isPlaying && player.playbackState == Player.STATE_READY) {
+                    cancelWatchdog()
+                    val uri = player.currentMediaItem?.localConfiguration?.uri
+                    val isOnline = uri?.scheme == "mk"
+                    val dur = player.duration
+                    val isShortTrial = prefs.settings.value.skipShortTrial && isOnline &&
+                        dur in 1L until PlaybackSkipPolicy.SHORT_TRIAL_THRESHOLD_MS
+                    if (!isShortTrial) {
+                        skipPolicy.resetAll()
+                        retriedFallbackMediaId = null
+                    }
+                } else if (!isPlaying && !player.playWhenReady) {
+                    cancelWatchdog()
+                }
+            }
+
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) = pushToWidget(player)
+
             override fun onPlayerError(error: PlaybackException) {
-                val uri = player.currentMediaItem?.localConfiguration?.uri
+                cancelWatchdog()
+                val curItem = player.currentMediaItem
+                val uri = curItem?.localConfiguration?.uri
+                val mediaId = curItem?.mediaId.orEmpty()
+
                 if (uri?.scheme == "mk") {
                     val source = uri.host ?: "netease"
                     val id = uri.pathSegments.firstOrNull() ?: uri.path.orEmpty().removePrefix("/")
+                    val name = uri.getQueryParameter("name").orEmpty()
+                    val wasFallback = api.wasLastStreamFallback(source, id)
                     api.invalidateResolvedStream(source, id)
+
+                    // 用户已主动暂停或失去音频焦点时不再自动换源或切歌，避免暂停后突然出声
+                    if (!player.playWhenReady) {
+                        retriedFallbackMediaId = null
+                        return
+                    }
+
+                    // 检查是否解析阶段已穷尽换源（若是则直接跳下一首，不再重复跑换源）
+                    var cause: Throwable? = error.cause
+                    var alreadyUnresolvable = false
+                    while (cause != null) {
+                        if (cause is StreamUnresolvableException) {
+                            alreadyUnresolvable = true
+                            break
+                        }
+                        cause = cause.cause
+                    }
+
+                    // 主源返回了非空死链（403/404/HTML）导致 ExoPlayer 报错时，自动标记主源失效并立刻尝试一次跨源换源
+                    if (!alreadyUnresolvable &&
+                        prefs.settings.value.autoFallbackSource &&
+                        name.isNotBlank() &&
+                        !wasFallback &&
+                        retriedFallbackMediaId != mediaId
+                    ) {
+                        retriedFallbackMediaId = mediaId
+                        api.markPrimaryDead(source, id)
+                        toasts.tryEmit("《$name》主源失效，正在自动换源…")
+                        player.prepare()
+                        player.play()
+                        return
+                    }
+                } else if (!player.playWhenReady) {
+                    retriedFallbackMediaId = null
+                    return
                 }
+
+                retriedFallbackMediaId = null
+                handleFailureSkip(error.errorCodeName)
             }
         })
 
@@ -145,6 +354,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        bufferingWatchdog?.let(mainHandler::removeCallbacks)
+        bufferingWatchdog = null
         // 服务结束时仅把播放态改为暂停，保留上次曲目标题与封面
         PlayerWidgetProvider.setPlayingStopped(this)
         mediaSession?.run {

@@ -6,7 +6,6 @@ import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
-import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -43,6 +42,7 @@ class PlayerManager(
     private val context: Context,
     private val prefs: Prefs,
     private val api: Api,
+    private val _toasts: MutableSharedFlow<String> = MutableSharedFlow(extraBufferCapacity = 16),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -64,12 +64,8 @@ class PlayerManager(
     /** 当前封面（运行时补全，歌单/封面接口慢时先靠 Song.pic）。 */
     val currentPic = MutableStateFlow("")
 
-    /** 一次性提示（错误、收藏结果等），由 UI 收集后 Toast。 */
-    private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    /** 一次性提示（错误、自动跳歌、收藏结果等），由 UI 收集后 Toast。 */
     val toasts: SharedFlow<String> = _toasts
-
-    /** 连续播放错误自动跳过计数，避免整个队列全是死链时无限连跳。 */
-    private var failStreak = 0
 
     private var lyricJob: kotlinx.coroutines.Job = kotlinx.coroutines.Job()
     private var favoriteJob: kotlinx.coroutines.Job = kotlinx.coroutines.Job()
@@ -107,7 +103,6 @@ class PlayerManager(
         override fun onIsPlayingChanged(playing: Boolean) {
             isPlaying.value = playing
             if (playing) {
-                failStreak = 0
                 // 冷启动恢复队列后首次点击播放，补记一条播放历史
                 currentSong.value?.let { s ->
                     if (lastHistoryKey != s.key) {
@@ -115,19 +110,6 @@ class PlayerManager(
                         prefs.addHistory(s)
                     }
                 }
-            }
-        }
-
-        override fun onPlayerError(error: PlaybackException) {
-            failStreak++
-            val c = controller ?: return
-            if (failStreak <= 3 && c.mediaItemCount > 1 && c.hasNextMediaItem()) {
-                _toasts.tryEmit("歌曲无法播放，自动跳过")
-                c.seekToNextMediaItem()
-                c.prepare()
-                c.play()
-            } else {
-                _toasts.tryEmit("播放失败：${error.errorCodeName}")
             }
         }
     }
@@ -204,7 +186,6 @@ class PlayerManager(
     fun playAll(songs: List<Song>, startIndex: Int = 0) {
         val c = controller ?: return
         if (songs.isEmpty()) return
-        failStreak = 0
         val idx = startIndex.coerceIn(0, songs.size - 1)
         queue.clear()
         queue.addAll(songs)
@@ -273,7 +254,6 @@ class PlayerManager(
         currentPic.value = ""
         currentFavorite.value = false
         lyricState.value = LyricState.Idle
-        failStreak = 0
         lastHistoryKey = ""
         prefs.saveQueue(emptyList(), 0)
     }
@@ -281,7 +261,6 @@ class PlayerManager(
     fun playAt(index: Int) {
         val c = controller ?: return
         if (index !in queue.indices) return
-        failStreak = 0
         c.seekTo(index, 0L)
         c.prepare()
         c.play()
@@ -290,7 +269,6 @@ class PlayerManager(
 
     fun toggle() {
         val c = controller ?: return
-        failStreak = 0
         if (c.isPlaying) c.pause() else {
             if (c.playbackState == Player.STATE_IDLE && c.mediaItemCount > 0) c.prepare()
             c.play()
@@ -300,7 +278,6 @@ class PlayerManager(
     fun next() {
         val c = controller ?: return
         if (c.mediaItemCount == 0) return
-        failStreak = 0
         c.seekToNextMediaItem()
         if (c.playbackState == Player.STATE_IDLE) {
             c.prepare()
@@ -311,7 +288,6 @@ class PlayerManager(
     fun prev() {
         val c = controller ?: return
         if (c.mediaItemCount == 0) return
-        failStreak = 0
         c.seekToPreviousMediaItem()
         if (c.playbackState == Player.STATE_IDLE) {
             c.prepare()
