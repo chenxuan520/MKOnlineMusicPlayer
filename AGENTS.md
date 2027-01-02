@@ -1,5 +1,11 @@
 # MKOnlineMusicPlayer – 架构速览
 
+## 0) 强制开发与提交规范（Reviewer + Fix Loop 红线）
+
+- **任何代码改动（PHP / Web / Cloudflare / EdgeOne / Android）在提交、推送、打包发布或部署前，必须先跑通对应技术栈的语法检查与单元测试/构建，并派发独立 Reviewer 完整审阅本次 diff**。
+- **必须执行 Reviewer + Fix Loop 闭环**：凡 Reviewer 指出任何 🔴 阻塞/高危问题或实质 🟡 中危/边界缺陷，必须先全部修复并重跑测试，再送 Reviewer 复审，**直到 Reviewer 明确给出 `VERDICT: PASS`（零阻塞、零遗留中危缺陷）后，才允许 `git commit` / `git push` / 发包 / 上线**。
+- 严禁跳过审查直接提交，也严禁在未复审修复项的情况下宣称“已过审”。
+
 ## 1) 项目概览
 
 MKOnlineMusicPlayer 是一个运行在浏览器里的在线音乐播放器。
